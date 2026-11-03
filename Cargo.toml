@@ -1,0 +1,33 @@
+[package]
+name = "filemgr"
+version = "0.1.0"
+edition = "2024"
+description = "Win11 风格多标签文件管理器（基于 compose-rs）"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "filemgr"
+path = "src/main.rs"
+
+[dependencies]
+compose = { package = "rustmp", path = "../compose-rs/crates/compose" }
+compose-material = { package = "rustmp-material", path = "../compose-rs/crates/compose-material" }
+# 与 compose 同一版本，仅用于装配应用本地字体集合（见 src/fonts.rs）。
+valo = "0.26"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_Time",
+] }
+
+[profile.dev]
+opt-level = 1
