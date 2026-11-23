@@ -19,7 +19,7 @@ use compose::runtime::{MutableState, mutable_state_of};
 use crate::fs::entry::{Category, FsEntry, SortSpec};
 use crate::fs::open_with::OpenWithApp;
 use crate::fs::ops::UndoStep;
-use crate::fs::places::{self, HOME_VIRTUAL, THIS_PC, TRASH_VIRTUAL};
+use crate::fs::places::{self, THIS_PC, TRASH_VIRTUAL};
 use crate::ui::menu::MItem;
 
 /// 全局惰性单元：取代每线程独立的状态容器，保留 `Cell`/`RefCell` 的重入短借用语义。
@@ -191,8 +191,9 @@ pub enum ClipKind {
     Cut,
 }
 
+/// 是否是个人目录。主页标签现在就指向这个真实路径，不再使用虚拟页。
 pub fn is_home(path: &Path) -> bool {
-    path.to_string_lossy() == HOME_VIRTUAL
+    path == places::home_path()
 }
 
 pub fn is_this_pc(path: &Path) -> bool {
@@ -205,7 +206,7 @@ pub fn is_trash(path: &Path) -> bool {
 }
 
 pub fn is_virtual(path: &Path) -> bool {
-    is_home(path) || is_this_pc(path) || is_trash(path)
+    is_this_pc(path) || is_trash(path)
 }
 
 /// 递归搜索现场。
@@ -274,9 +275,6 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        if is_home(&self.path) {
-            return "主页".into();
-        }
         if is_this_pc(&self.path) {
             return "此电脑".into();
         }
@@ -402,15 +400,9 @@ pub struct Model {
 
 impl Model {
     pub(crate) fn new() -> Self {
-        let first = START_PATH
-            .get()
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from(HOME_VIRTUAL));
+        let first = START_PATH.get().cloned().unwrap_or_else(places::home_path);
         let mut tab = Tab::new(1, first.clone());
-        if is_home(&first) {
-            tab.entries = places::home_entries(false);
-            tab.view = (0..tab.entries.len()).collect();
-        } else if is_this_pc(&first) {
+        if is_this_pc(&first) {
             tab.entries = places::volume_entries();
             tab.view = (0..tab.entries.len()).collect();
         } else {
@@ -1168,7 +1160,7 @@ pub fn tab_glyph(i: usize) -> crate::fs::entry::Glyph {
 pub fn can_up() -> bool {
     peek(|m| {
         let p = tab_for(m).path.clone();
-        !is_home(&p) && !is_this_pc(&p) && places::parent_dir(&p).is_some()
+        !is_this_pc(&p) && places::parent_dir(&p).is_some()
     })
 }
 

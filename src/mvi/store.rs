@@ -254,7 +254,9 @@ fn run(effect: Effect) {
         Effect::BlurText => compose::input_router::blur(),
         Effect::FocusField(kind) => state::request_field_focus(kind),
         Effect::SetRenameText(text) => state::rename_text().set(text),
-        Effect::SetAddressText(text) => state::sync_address_field(&text),
+        Effect::SetAddressText(text) => {
+            state::sync_address_field(&places::address_text(std::path::Path::new(&text)));
+        }
         Effect::SetDark(on) => state::dark_state().set(on),
         Effect::SetTheme(id) => state::set_theme_id(id),
         Effect::SetLiquidGlass(on) => {

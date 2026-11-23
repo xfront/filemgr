@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use compose::async_rt::{sleep, spawn};
 use compose::layout::{
     Alignment, Arrangement, Column, CrossAxisAlignment, DrawBuilder, Modifier, NodeRef, Policy,
-    add_node, last_click_local, node_abs_rect, with_content_scope,
+    add_node, invalidate_draw_node, last_click_local, node_abs_rect, scroll_by, scroll_metrics,
+    with_content_scope,
 };
 use compose::material::{glass_spec, liquid_glass_enabled, theme_colors};
 use compose::prelude::Color;
@@ -19,7 +20,6 @@ use compose::raw_input::RawEvent;
 use compose::runtime::{add_frame_driver, mutable_state_of, remember};
 use compose::material::widgets::{
     BareTextField, BareTextFieldMultiline, GlassOrBg, Image, ImageSource, LazyColumn, LazyGrid,
-    LazyListHandle, active_lazy,
     set_field_accent_selection, set_on_submit,
 };
 
@@ -44,6 +44,105 @@ static SUPPRESS: MainLazy<Cell<bool>> = MainLazy::new(|| Cell::new(false));
 /// 上一次已「滚进视口」的焦点行；只有焦点真的变了才自动滚动，
 /// 否则每帧都强行把焦点行拉回视口会和鼠标滚轮抢滚动，列表卡在选中行。
 static LAST_FOCUS: MainLazy<Cell<Option<usize>>> = MainLazy::new(|| Cell::new(None));
+
+/// 当前视图实际的滚动容器：视图切换后由 `body()` 每次重组时写入。
+///
+/// 不用框架的 `current_list()`：它从全部节点里挑最后一个注册句柄，视图切换时旧视图的帧驱动
+/// 可能仍在注册，列数会沿用旧值（详情 1 → 网格 8），于是所有格子都被算成第一列。
+static CURRENT_LIST: MainLazy<RefCell<Option<ListHandle>>> = MainLazy::new(|| RefCell::new(None));
+
+/// 列表命中句柄：只依赖本模块刚创建的滚动节点与当前视图的行高/列数。
+#[derive(Clone)]
+struct ListHandle {
+    node: NodeRef,
+    extent: f32,
+    columns: usize,
+}
+
+impl ListHandle {
+    fn rect(&self) -> (f32, f32, f32, f32) {
+        node_abs_rect(self.node.clone())
+    }
+
+    fn metrics(&self) -> Option<(f32, f32, f32)> {
+        scroll_metrics(self.node.clone())
+    }
+
+    fn invalidate(&self) {
+        invalidate_draw_node(self.node.clone());
+    }
+
+    /// 与矩形相交的可见条目索引（行主序，网格按当前列数换算）。
+    fn items_in_rect(&self, rect: (f32, f32, f32, f32), count: usize) -> Vec<usize> {
+        let Some((off, _, _)) = self.metrics() else {
+            return Vec::new();
+        };
+        let (ax, ay, aw, lh) = self.rect();
+        rect_items(rect, count, (ax, ay, aw, lh), off, self.extent, self.columns)
+    }
+
+    fn scroll_index_into_view(&self, index: usize) -> bool {
+        let Some((off, content, view)) = self.metrics() else {
+            return false;
+        };
+        if view <= 0.0 || content <= 0.0 {
+            return false;
+        }
+        let cols = self.columns.max(1);
+        let top = (index / cols) as f32 * self.extent;
+        let h = self.extent;
+        if top < off {
+            scroll_by(self.node.clone(), top - off - h * 0.5);
+            true
+        } else if top + h > off + view {
+            scroll_by(self.node.clone(), top + h - off - view + h * 0.5);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn current_list() -> Option<ListHandle> {
+    CURRENT_LIST.with(|h| h.borrow().clone())
+}
+
+/// 纯几何命中：把点所在矩形换成条目索引。列数必须来自当前视图，旧视图的列数会把
+/// 所有网格格子算成第一列。
+fn rect_items(
+    rect: (f32, f32, f32, f32),
+    count: usize,
+    bounds: (f32, f32, f32, f32),
+    off: f32,
+    extent: f32,
+    columns: usize,
+) -> Vec<usize> {
+    let (ax, ay, aw, lh) = bounds;
+    let cols = columns.max(1);
+    let cw = aw / cols as f32;
+    let ch = extent.max(1.0);
+    let rows = count.div_ceil(cols);
+    let hit = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        rect.0 < x1 && x0 < rect.2 && rect.1 < y1 && y0 < rect.3
+    };
+    let first = (off / ch).floor().max(0.0) as usize;
+    let last = ((off + lh) / ch).ceil() as usize + 1;
+    let mut out = Vec::new();
+    for r in first..rows.min(last) {
+        for c in 0..cols {
+            let i = r * cols + c;
+            if i >= count {
+                break;
+            }
+            let x0 = ax + c as f32 * cw;
+            let y0 = ay + r as f32 * ch - off;
+            if hit(x0, y0, x0 + cw, y0 + ch) {
+                out.push(i);
+            }
+        }
+    }
+    out
+}
 
 /// 条目拖放会话：按下时固化路径与修饰键，移动超过阈值才真正成为拖拽。
 #[derive(Clone)]
@@ -341,19 +440,24 @@ fn body(mode: ViewMode) {
     let dummy = remember(|| mutable_state_of(usize::MAX));
     let count = state::row_count();
     let modifier = Modifier::new().fill_max_width().weight(1.0, true);
-    match mode {
-        ViewMode::Details | ViewMode::List => {
-            LazyColumn(modifier, count, dummy, theme::ROW_H, move |k| {
-                row(k, mode, theme::ROW_H)
-            });
-        }
-        ViewMode::LargeIcons | ViewMode::MediumIcons => {
-            let (cw, ch) = mode.cell();
-            let cols = grid_cols(cw).max(1);
-            LazyGrid(modifier, count, cols, dummy, (cw, ch), move |k| {
-                grid_cell(k, mode)
-            });
-        }
+    {
+        let handle = match mode {
+            ViewMode::Details | ViewMode::List => {
+                let node = LazyColumn(modifier, count, dummy, theme::ROW_H, move |k| {
+                    row(k, mode, theme::ROW_H)
+                });
+                ListHandle { node, extent: theme::ROW_H, columns: 1 }
+            }
+            ViewMode::LargeIcons | ViewMode::MediumIcons => {
+                let (cw, ch) = mode.cell();
+                let cols = grid_cols(cw).max(1);
+                let node = LazyGrid(modifier, count, cols, dummy, (cw, ch), move |k| {
+                    grid_cell(k, mode)
+                });
+                ListHandle { node, extent: ch, columns: cols }
+            }
+        };
+        CURRENT_LIST.with(|h| *h.borrow_mut() = Some(handle));
     }
     remember(|| add_frame_driver(keep_focus_visible));
     if count == 0 {
@@ -376,7 +480,7 @@ fn grid_cols(cell_w: f32) -> usize {
 /// 引擎的点击模型不带修饰键也不区分「按下后拖动」，所以这两种手势都在 raw 层自己做。
 /// 返回 `true` 表示事件已被消费；Release 一律放行，让引擎收尾按压状态。
 pub fn marquee_mouse(ev: &RawEvent, win_w: f32) -> bool {
-    let Some(lazy) = active_lazy() else {
+    let Some(lazy) = current_list() else {
         return false;
     };
     let (vw, _) = compose::layout::viewport_size();
@@ -527,7 +631,7 @@ pub fn marquee_mouse(ev: &RawEvent, win_w: f32) -> bool {
 }
 
 /// 点所在的行索引。零面积点不会被 `items_in_rect` 命中，给一个极小正矩形。
-fn row_at(lazy: &LazyListHandle, lx: f32, ly: f32) -> Option<usize> {
+fn row_at(lazy: &ListHandle, lx: f32, ly: f32) -> Option<usize> {
     lazy.items_in_rect((lx, ly, lx + 0.5, ly + 0.5), state::row_count())
         .into_iter()
         .next()
@@ -538,7 +642,7 @@ fn row_at(lazy: &LazyListHandle, lx: f32, ly: f32) -> Option<usize> {
 /// `LazyGrid` 按整格宽/整格高命中，格子四周与图标之间的空白几何上仍属于该条目。
 /// 这些空白要留给橡皮筋框选，否则一按下就进入条目拖放，永远拉不出选区。
 fn grid_content_hit(
-    lazy: &LazyListHandle,
+    lazy: &ListHandle,
     lx: f32,
     ly: f32,
     row: usize,
@@ -606,7 +710,7 @@ fn grid_content_hit_at(
 }
 
 /// 松手落点是否是合法的目标文件夹：不能落回源项自身或源目录内部。
-fn drop_target_at(lazy: &LazyListHandle, lx: f32, ly: f32, sources: &[PathBuf]) -> Option<PathBuf> {
+fn drop_target_at(lazy: &ListHandle, lx: f32, ly: f32, sources: &[PathBuf]) -> Option<PathBuf> {
     let (ax, ay, aw, ah) = lazy.rect();
     let target = if lx < ax || lx > ax + aw - 14.0 || ly < ay || ly > ay + ah {
         // 列表之外先看左侧导航树里的目录行。
@@ -631,7 +735,7 @@ fn invalidate_drag_overlay() {
     }
 }
 
-fn set_drop_target(target: Option<PathBuf>, lazy: &LazyListHandle) {
+fn set_drop_target(target: Option<PathBuf>, lazy: &ListHandle) {
     let changed = DROP_TARGET.with(|t| {
         let mut t = t.borrow_mut();
         if *t != target {
@@ -689,10 +793,10 @@ fn take_suppress() -> bool {
     SUPPRESS.replace(false)
 }
 
-/// 命中矩形的条目路径。索引命中由 compose-rs 的 `LazyListHandle` 统一计算，
+/// 命中矩形的条目路径。索引命中由本模块的 `ListHandle` 按当前视图统一计算，
 /// 这里只把可见行索引映射回文件条目。
 fn rows_in(rect: (f32, f32, f32, f32)) -> Vec<PathBuf> {
-    let Some(lazy) = active_lazy() else {
+    let Some(lazy) = current_list() else {
         return Vec::new();
     };
     lazy.items_in_rect(rect, state::row_count())
@@ -1200,7 +1304,7 @@ fn keep_focus_visible() {
     if LAST_FOCUS.get() == Some(row) {
         return;
     }
-    let Some(lazy) = active_lazy() else { return };
+    let Some(lazy) = current_list() else { return };
     let Some((_, content, view)) = lazy.metrics() else {
         return;
     };
@@ -1484,6 +1588,21 @@ pub fn filter_menu() -> Vec<Vec<MItem>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rect_items_uses_current_grid_columns() {
+        // 大图标：容器宽 1057、8 列、行高 132。第二格图标中心的点必须命中索引 1；
+        // 若沿用详情视图的列数 1，这里会错误地命中第 0 项（曾经的“只能选中第一个”）。
+        let bounds = (223.0, 134.0, 1057.0, 648.0);
+        let point = (410.0, 167.0, 410.5, 167.5);
+        assert_eq!(rect_items(point, 60, bounds, 0.0, 132.0, 8), vec![1]);
+        // 第二行第三列对应索引 10。
+        let lower = (544.0, 299.0, 544.5, 299.5);
+        assert_eq!(rect_items(lower, 60, bounds, 0.0, 132.0, 8), vec![10]);
+        // 详情视图仍是单列，行高 29：y=150 落在第 0 行。
+        let detail_point = (410.0, 150.0, 410.5, 150.5);
+        assert_eq!(rect_items(detail_point, 60, bounds, 0.0, 29.0, 1), vec![0]);
+    }
 
     #[test]
     fn grid_content_hit_separates_blank_area() {

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="filemgr"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="filemgr"
+           UpgradeCode="9B0C6B6A-3F0C-4B8E-9F5A-5D2C0F4A8E11">
+    <Package Id="*"
+             InstallerVersion="200"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="Win11-style multi-tab file manager"
+             Manufacturer="filemgr" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of filemgr is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="filemgr.ico" SourceFile="$(var.SourceDir)\packaging\icons\filemgr.ico" />
+    <Property Id="ARPPRODUCTICON" Value="filemgr.ico" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="filemgr" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="filemgr" />
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="filemgr" Level="1">
+      <ComponentGroupRef Id="Files" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Product>
+
+  <Fragment>
+    <ComponentGroup Id="Files" Directory="INSTALLFOLDER">
+      <Component Id="Executable" Guid="*" Win64="yes">
+        <File Id="filemgr.exe" Source="$(var.TargetDir)\filemgr.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="License" Guid="*" Win64="yes">
+        <File Id="LicenseFile" Source="$(var.SourceDir)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Id="Readme" Guid="*" Win64="yes">
+        <File Id="ReadmeFile" Source="$(var.SourceDir)\README.md" KeyPath="yes" />
+      </Component>
+      <Component Id="Icon" Guid="*" Win64="yes">
+        <File Id="IconFile" Source="$(var.SourceDir)\packaging\icons\filemgr.ico" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcut" Guid="*" Win64="yes">
+        <Shortcut Id="filemgrShortcut"
+                  Name="filemgr"
+                  Description="Win11-style multi-tab file manager"
+                  Target="[INSTALLFOLDER]filemgr.exe"
+                  Icon="filemgr.ico" />
+        <RemoveFolder Id="RemoveStartMenuFolder"
+                      Directory="ApplicationProgramsFolder"
+                      On="uninstall" />
+        <!-- ProgramMenuFolder 是每用户目录：ICE38 / ICE43 / ICE57 要求这里的
+             KeyPath 落在 HKCU，且组件里不能混入 Program Files 的目录清理。 -->
+        <RegistryValue Root="HKCU"
+                       Key="Software\filemgr\filemgr"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

@@ -1,0 +1,246 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Packaging version: $v"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcursor-dev libxi-dev libxkbcommon-dev \
+            libwayland-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --bin filemgr
+
+      - name: Package tar.gz and deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="filemgr-${VERSION}-linux-x86_64"
+          rm -rf "$root" *.tar.gz *.deb
+
+          mkdir -p "$root/usr/bin" "$root/usr/share/doc/filemgr" \
+                   "$root/usr/share/icons/hicolor/512x512/apps"
+          cp target/release/filemgr "$root/usr/bin/filemgr"
+          cp packaging/icons/filemgr_512.png "$root/usr/share/icons/hicolor/512x512/apps/filemgr.png"
+          cp LICENSE README.md "$root/usr/share/doc/filemgr/"
+          chmod 755 "$root/usr/bin/filemgr"
+          tar -czf "filemgr-${VERSION}-linux-x86_64.tar.gz" -C "$root" .
+
+          deb="filemgr-deb-${VERSION}-amd64"
+          rm -rf "$deb"
+          mkdir -p "$deb/DEBIAN" "$deb/usr/bin" \
+                   "$deb/usr/share/applications" "$deb/usr/share/doc/filemgr" \
+                   "$deb/usr/share/icons/hicolor/512x512/apps"
+          cp target/release/filemgr "$deb/usr/bin/filemgr"
+          cp packaging/linux/filemgr.desktop "$deb/usr/share/applications/filemgr.desktop"
+          cp packaging/icons/filemgr_512.png "$deb/usr/share/icons/hicolor/512x512/apps/filemgr.png"
+          cp LICENSE README.md "$deb/usr/share/doc/filemgr/"
+          chmod 755 "$deb/usr/bin/filemgr"
+          cat > "$deb/DEBIAN/control" <<EOF
+          Package: filemgr
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6, libx11-6, libxcb1, libxkbcommon0, libwayland-client0
+          Maintainer: filemgr <noreply@example.invalid>
+          Description: Win11-style multi-tab file manager
+           A fast, predictable file manager built with Rust and compose-rs.
+          EOF
+          dpkg-deb --build --root-owner-group "$deb" "filemgr-${VERSION}-linux-amd64.deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            *.tar.gz
+            *.deb
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            arch: x86_64
+          - target: aarch64-apple-darwin
+            arch: arm64
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --bin filemgr --target ${{ matrix.target }}
+
+      - name: Verify binary architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.target }}/release/filemgr"
+          expected="${{ matrix.arch == 'x86_64' && 'x86_64' || 'arm64' }}"
+          file "$binary"
+          file "$binary" | grep -q "$expected"
+          test -x "$binary"
+
+      - name: Package app and dmg
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="filemgr.app"
+          rm -rf "$app" *.dmg
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/filemgr" "$app/Contents/MacOS/filemgr"
+          cp packaging/icons/filemgr.icns "$app/Contents/Resources/filemgr.icns"
+          cp LICENSE README.md "$app/Contents/Resources/"
+          sed "s/__VERSION__/${VERSION}/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          chmod 755 "$app/Contents/MacOS/filemgr"
+          hdiutil create \
+            -volname "filemgr ${VERSION}" \
+            -srcfolder "$app" \
+            -ov -format UDZO \
+            "filemgr-${VERSION}-macos-${{ matrix.arch }}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-package
+          path: '*.dmg'
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --bin filemgr --target x86_64-pc-windows-msvc
+
+      - name: Install WiX Toolset v3
+        run: choco install wixtoolset -y --no-progress
+
+      - name: Package msi and portable zip
+        shell: pwsh
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+          $candle = (Get-Command candle.exe -ErrorAction Stop).Source
+          $wix = Split-Path $candle
+          $targetDir = (Resolve-Path 'target\x86_64-pc-windows-msvc\release').Path
+          $sourceDir = (Resolve-Path '.').Path
+          $version = $env:VERSION
+
+          & "$wix\candle.exe" `
+            -dVersion="$version" `
+            -dTargetDir="$targetDir" `
+            -dSourceDir="$sourceDir" `
+            packaging\windows\filemgr.wxs `
+            -out filemgr.wixobj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & "$wix\light.exe" filemgr.wixobj `
+            -out "filemgr-$version-windows-x86_64.msi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $portable = "filemgr-$version-windows-x86_64-portable"
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\filemgr.exe" $portable
+          Copy-Item packaging\icons\filemgr.ico $portable
+          Copy-Item LICENSE, README.md $portable
+          Compress-Archive -Path "$portable\*" `
+            -DestinationPath "filemgr-$version-windows-x86_64-portable.zip" -Force
+
+          Remove-Item filemgr.wixobj -ErrorAction SilentlyContinue
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            *.msi
+            *.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*
+          generate_release_notes: true

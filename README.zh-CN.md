@@ -65,9 +65,11 @@ cargo test --bin filemgr
 | --- | --- |
 | Linux | amd64 的 `.deb`，以及通用 `.tar.gz` |
 | macOS | x86_64 与 Apple Silicon 的未签名 `.dmg` |
-| Windows | 当前用户安装的 `.msi`，以及便携版 `.zip` |
+| Windows | x64 系统级 `.msi`（安装到 Program Files，需管理员权限），以及便携版 `.zip` |
 
 推送 `v*` 标签会触发工作流并把安装包上传到 GitHub Release；推送到 `main`、Pull Request 和手动触发只会上传 Actions 产物，不会创建 Release。
+
+应用图标由 `packaging/icons/generate.py` 生成；仓库内已包含 PNG / ICO / ICNS 产物，分别用于 Linux、Windows 和 macOS 安装包。
 
 ### 架构说明
 

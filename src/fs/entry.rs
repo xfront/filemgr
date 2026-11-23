@@ -3,6 +3,26 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
+/// 路径是否是链接：Unix 符号链接，或 Windows 的 `.lnk` 快捷方式。
+/// 侧栏树和列表角标共用，避免两处判定不一致。
+pub fn is_link_path(path: &Path) -> bool {
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        return true;
+    }
+    false
+}
+
 #[cfg(unix)]
 /// 同一目录里 uid 高度重复，用户名查询（getpwuid）按 uid 缓存一次即可。
 /// 后台扫描线程也会读，因此用 Mutex 共享，而不是每线程一份。
@@ -59,12 +79,6 @@ impl FsEntry {
             size_known: false,
             glyph: None,
         }
-    }
-
-    /// 覆盖图标字形（只用于虚拟页条目）。
-    pub fn with_glyph(mut self, g: Glyph) -> Self {
-        self.glyph = Some(g);
-        self
     }
 
     pub fn kind(&self) -> Glyph {
@@ -381,10 +395,20 @@ pub fn owner_of(_path: &Path, md: &std::fs::Metadata) -> String {
     if let Some(name) = OWNER_CACHE.lock().unwrap().get(&uid).cloned() {
         return name;
     }
+    // macOS 的 getpwuid 返回共享缓冲，多线程扫描会串名；getpwuid_r 才安全。
     let name = unsafe {
-        let pw = libc::getpwuid(uid);
-        if !pw.is_null() {
-            let name = std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy();
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let ok = libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut result,
+        );
+        if ok == 0 && !result.is_null() && !pwd.pw_name.is_null() {
+            let name = std::ffi::CStr::from_ptr(pwd.pw_name).to_string_lossy();
             if !name.is_empty() {
                 name.into_owned()
             } else {

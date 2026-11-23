@@ -23,6 +23,8 @@ fn main() {
             state::set_start_path(p);
         }
     }
+    // Linux 上确保桌面入口与图标存在，窗口管理器才能显示应用图标而不是齿轮占位符。
+    fs::icon::ensure_desktop_entry();
     // 登记文本控件的输入路由（键盘 / 字符 / IME / 剪贴板 / 滚动）。
     compose::install_router();
     compose::render::run_app_with(window_config(), app::FileMgrApp);

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(windows)]
 use std::sync::OnceLock;
@@ -23,7 +23,7 @@ use compose::async_rt::{CancelToken, spawn_blocking_cancellable};
 const PROGRESS_STEP: u64 = 4 * 1024 * 1024;
 const COPY_BUF: usize = 256 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConflictPolicy {
     /// 跳过目标同名项。
     Skip,
@@ -31,6 +31,8 @@ pub enum ConflictPolicy {
     Overwrite,
     /// 保留两者（`名称 - 副本.ext`）。
     KeepBoth,
+    /// 用对话框里输入的名称落地；仍会避开磁盘和本批次的同名项。
+    CustomName(String),
 }
 
 #[derive(Clone, Debug)]
@@ -677,6 +679,15 @@ fn resolve_name(
         ConflictPolicy::Skip => None,
         // 只有磁盘上真有同名项时覆盖；同一批次里撞名不能让两个 worker 写同一个文件。
         ConflictPolicy::Overwrite if disk_exists && !reserved_exists => Some(name.to_string()),
+        ConflictPolicy::CustomName(custom) => {
+            // 不允许借输入框跳目录：只取最后一段文件名，再按本批次避重。
+            let base = std::path::Path::new(custom)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| name.to_string());
+            Some(keep_both_name_reserved(dir, &base, reserved))
+        }
         _ => Some(keep_both_name_reserved(dir, name, reserved)),
     }
 }
@@ -1155,12 +1166,19 @@ fn trash_location_for(origin: &Path) -> Result<TrashLocation, String> {
 fn trash_location_for(origin: &Path) -> Result<TrashLocation, String> {
     let volume = volume_root_of(origin);
     let uid = unsafe { libc::getuid() };
-    let root = if volume == Path::new("/") {
-        let home = super::places::known_folder_path(super::places::KnownFolder::Profile)
-            .ok_or_else(|| "找不到个人目录，无法确定废纸篓位置".to_string())?;
+    let home = super::places::known_folder_path(super::places::KnownFolder::Profile)
+        .ok_or_else(|| "找不到个人目录，无法确定废纸篓位置".to_string())?;
+    let root = if same_volume(origin, &home) {
+        // APFS 数据卷可能以 /System/Volumes/Data/... 呈现，按是否同 home 卷判断更可靠。
         home.join(".Trash")
     } else {
-        volume.join(".Trashes").join(uid.to_string())
+        let base = volume.join(".Trashes");
+        fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o1777));
+        let user_root = base.join(uid.to_string());
+        fs::create_dir_all(&user_root).map_err(|e| e.to_string())?;
+        let _ = fs::set_permissions(&user_root, fs::Permissions::from_mode(0o700));
+        user_root
     };
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     check_trash_volume(origin, &root)?;

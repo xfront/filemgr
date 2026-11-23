@@ -7,7 +7,7 @@
 `filemgr` 是一个基于 Rust / compose-rs 的 Win11 风格多标签文件管理器，目标是稳定、顺手、可预测。
 
 - Edition 2024，要求 Rust 1.85+。
-- 依赖来自 crates.io：`compose`（包名 `rustmp`）、`compose-material`（包名 `rustmp-material`），版本 `0.1.2`。同级的 `compose-rs` 仓库是框架源码，核对 API 时可以参考，但构建本工程不需要改它。
+- 依赖来自 crates.io：`compose`（包名 `rustmp`）版本 `0.1.5`；控件只从 `compose::material::widgets` 取，不直接依赖 `rustmp-material`。同级 `compose-rs` 仓库是框架源码，核对 API 时可以参考，但构建本工程不需要改它。
 - 平台依赖：Windows 用 `windows-sys`，Unix 用 `libc`，Linux 额外用 `arboard` 保活剪贴板，`valo` 用于装配应用本地字体集合。
 
 常用命令：
@@ -85,7 +85,7 @@ src/
 │   ├── format.rs           大小/时间格式化
 │   ├── open_with.rs        系统关联程序与候选枚举
 │   ├── ops.rs              复制/移动/删除/回收站/撤销栈
-│   ├── places.rs           主页、此电脑、快速访问、回收站虚拟页
+│   ├── places.rs           此电脑/回收站虚拟页、主页真实路径解析、快速访问
 │   └── scan.rs             目录扫描、递归搜索、目录大小
 ├── mvi/
 │   ├── mod.rs              MVI 说明与导出
@@ -114,7 +114,7 @@ src/
 
 - 每个标签页有自己的 `token`，旧 token 的结果会被 reducer 丢弃。
 - 隐藏项由 `m.show_hidden` 决定，扫描线程也会跳过。
-- 虚拟页（主页、此电脑、回收站）不走磁盘扫描，由 `places.rs` 直接生成条目。
+- 主页标签就是真实个人目录（`places::home_path()`），走普通磁盘扫描，可粘贴/拖放/创建/向上；旧 `filemgr:home` 仅作地址别名兼容。此电脑与回收站仍是虚拟页，由 `places.rs` 直接生成条目。
 
 ### 4.2 搜索
 
@@ -193,7 +193,7 @@ Paste / DropItems
 - 回收项按各系统约定放在**源路径同卷**的位置：Windows 用 `$Recycle.Bin/<SID>` 的 `$R`/`$I` 配对，macOS 用 `~/.Trash` 或卷根 `.Trashes/<uid>`，Linux 用 XDG `.Trash/<uid>` 或 `.Trash-<uid>` 的 `files/` + `info/*.trashinfo`。删除只做同卷 `rename`，跨卷直接报错，不要复制+删除。
 - 回收站索引按**实际成功项**落盘：`restore_from_trash` / `empty_trash` / `delete_forever` 中途失败时，已成功的从索引移除，失败的保留，不能早退导致幽灵条目或无索引垃圾；错误信息要带已成功数量。索引用临时文件 + `.bak` 原子替换，主文件缺失时回退读备份；`delete_to_recycle_bin` 写索引失败时要回滚本次搬走的项，回滚不了才尽力写回索引并明确报错。裸文件名只在路径确实位于该记录的回收目录时才允许匹配。
 - 回收站视图由应用索引驱动；元数据只是让系统文件管理器也能识别这些项。文案和文档仍称「应用内回收站」，别声称调用系统回收站 API。
-- 地址栏支持 `~`、`~/…`、`$VAR`、`${VAR}`、`%VAR%` 与 `shell:trash` / 回收站；`state::is_virtual()` 必须同时覆盖主页、此电脑和回收站。
+- 地址栏支持 `~`、`~/…`、`$VAR`、`${VAR}`、`%VAR%` 与 `shell:trash` / 回收站；`shell:home` / `主页` 解析到真实个人目录。`state::is_virtual()` 只覆盖此电脑和回收站，不覆盖主页。
 - 路径比较在 Windows/macOS 忽略大小写。
 - Linux 卷枚举要覆盖 `/run/media/<user>/<label>`；Unix 根面包屑标签用 `MAIN_SEPARATOR_STR`。
 - 外部进程统一返回 `std::io::Result`，由调用方提示失败；Windows 用 `explorer.exe`/`wt.exe`，macOS 用 `open`，Linux 用 `xdg-open`/终端候选。
@@ -238,6 +238,7 @@ Paste / DropItems
 - `LazyGrid` 按整格宽/整格高命中，网格里视觉上的空白也落在某个条目上；Press 时要再用图标/文件名矩形判定内容命中，空白作为 `ANCHOR` 框选起点，否则一按下就进入条目拖放，永远拉不出多选。
 - 空白单击在 Release 收口：没形成 `BAND` 就取消改名或 `ClearSelection`，同时置 `SUPPRESS` 吞掉随后派给格子的 click；`handle_file_click` 的 `take_suppress()` 必须早于改名提交。
 - 模态/菜单/地址栏编辑时 raw 手势让位；行内改名例外，否则空白单击到不了 raw 层。改名框几何统一由 `grid_rename_box` 提供，命中判定要覆盖输入框下半部。
+- 模态卡片整体（含空白区）必须有自己的空点击区吞掉点击，否则点击会沿祖先链冒泡到遮罩的 `Clickable` 触发 `Escape`，表现为点卡片空白处直接关闭对话框。「复选框 + 文案」也必须共用一个可点击区，避免点到文字时发生同样的问题。
 - `keep_focus_visible` 只在 `Model::focus_scroll`（键盘导航）为真时滚进视口；鼠标点选的行本来就在眼前，别让自动滚动把它往上拽一页。
 
 ### 新增键盘快捷键
@@ -276,7 +277,7 @@ cargo test --bin filemgr
 - 不要修改 `compose-rs` 或 crates.io 依赖源码来修本应用的问题，除非任务明确针对框架本身。
 - 不要删除或改写 `.codebuddy/` 目录；它保存项目相关数据，不是临时缓存。
 
-发布流水线在 `.github/workflows/release.yml`：Linux 产出 `.deb` + `.tar.gz`，macOS 产出 x86_64/arm64 未签名 `.dmg`，Windows 产出 WiX v3 的 per-user `.msi` + 便携 `.zip`。只有 `v*` 标签会创建 Release；安装包模板放在 `packaging/`。
+发布流水线在 `.github/workflows/release.yml`：Linux 产出 `.deb` + `.tar.gz`，macOS 产出 x86_64/arm64 未签名 `.dmg`，Windows 产出 WiX v3 的 x64 per-machine `.msi`（Program Files，需管理员权限）+ 便携 `.zip`。只有 `v*` 标签会创建 Release；安装包模板放在 `packaging/`。应用图标源为 `packaging/icons/generate.py`，生成的 PNG/ICO/ICNS 分别用于 Linux 桌面入口、Windows EXE/MSI/快捷方式和 macOS `.app`。Linux 启动时 `fs::icon::ensure_desktop_entry()` 会把桌面入口和 512 图标写入用户数据目录，`StartupWMClass=filemgr` 与 winit 默认的 X11 `WM_CLASS` 对应，避免任务栏显示齿轮占位符。
 
 ## 9. 验证清单
 

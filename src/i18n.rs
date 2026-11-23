@@ -148,6 +148,22 @@ const EN_US: &[(&str, &str)] = &[
     ("个项目？", "items?"),
     ("个项目", "items"),
     ("项目不进入回收站，删除后无法恢复。", "These items will not go to the Recycle Bin and cannot be restored."),
+    ("文件冲突", "File Conflict"),
+    ("替换", "Replace"),
+    ("文件？", "file?"),
+    ("中已经存在一个同名的文件", " already contains a file with the same name"),
+    ("若替换它，将覆盖其内容。", "Replacing it will overwrite its contents."),
+    ("原文件", "Original file"),
+    ("替换为", "Replace with"),
+    ("大小", "Size"),
+    ("上次修改：", "Last modified: "),
+    ("为目标选择一个新名称(S)", "Choose a new name for the destination(S)"),
+    ("重置", "Reset"),
+    ("将此操作应用到所有文件", "Apply this operation to all files"),
+    ("取消(C)", "Cancel(C)"),
+    ("跳过(S)", "Skip(S)"),
+    ("就地复制(U)", "Copy in place(U)"),
+    ("目标文件夹", "Destination folder"),
 ];
 
 fn lang_dir() -> PathBuf {

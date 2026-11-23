@@ -65,9 +65,11 @@ cargo test --bin filemgr
 | --- | --- |
 | Linux | `.deb` (amd64) and a generic `.tar.gz` |
 | macOS | unsigned `.dmg` for x86_64 and Apple Silicon |
-| Windows | per-user `.msi` and a portable `.zip` |
+| Windows | x64 per-machine `.msi` (installs under Program Files) and a portable `.zip` |
 
 Push a `v*` tag to trigger the workflow and attach the packages to a GitHub Release. The same workflow runs on `main`, pull requests and manual dispatch, uploading artifacts without creating a release.
+
+The app icon is generated from `packaging/icons/generate.py`; PNG, ICO and ICNS outputs are checked in and used by Linux, Windows and macOS packages respectively.
 
 ### Architecture
 

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=filemgr
+GenericName=File Manager
+Comment=Win11-style multi-tab file manager
+Exec=filemgr
+Icon=filemgr
+Terminal=false
+Categories=System;FileManager;
+StartupWMClass=filemgr

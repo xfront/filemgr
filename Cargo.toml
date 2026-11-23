@@ -18,6 +18,9 @@ compose = { package = "rustmp", version = "0.1.5" }
 # 与 compose 同一版本，仅用于装配应用本地字体集合（见 src/fonts.rs）。
 valo = "0.27"
 
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",

@@ -4,6 +4,7 @@
 //! 且只在有浮层打开时组合内容。
 
 use std::cell::RefCell;
+use std::path::Path;
 
 use compose::layout::{
     Alignment, Arrangement, Box, Canvas, Clickable, Column, CrossAxisAlignment, DrawBuilder,
@@ -17,6 +18,7 @@ use compose::ui::window::Overlay;
 use compose::material::widgets::{BareTextField, GlassOrBg, Text, set_on_submit};
 
 use super::{ctl, icons, theme};
+use crate::fs::format::{format_mtime_locale, human_size};
 use crate::fs::ops::ConflictPolicy;
 use crate::i18n::t;
 use crate::mvi::{Intent, dispatch};
@@ -48,6 +50,37 @@ fn open_with_search_st() -> MutableState<String> {
     OPEN_WITH_SEARCH.with(|s| {
         let mut s = s.borrow_mut();
         *s.get_or_insert_with(|| mutable_state_of(String::new()))
+    })
+}
+
+/// 冲突对话框的新名称输入框、展开态与「应用到所有文件」勾选。
+/// 这些都是纯 UI 输入状态，和 `OPEN_WITH_SEARCH` 一样交给 compose 管理。
+static CONFLICT_NEW_NAME: MainLazy<RefCell<Option<MutableState<String>>>> =
+    MainLazy::new(|| RefCell::new(None));
+static CONFLICT_NAME_OPEN: MainLazy<RefCell<Option<MutableState<bool>>>> =
+    MainLazy::new(|| RefCell::new(None));
+static CONFLICT_APPLY_ALL: MainLazy<RefCell<Option<MutableState<bool>>>> =
+    MainLazy::new(|| RefCell::new(None));
+static CONFLICT_INIT_KEY: MainLazy<RefCell<Option<String>>> = MainLazy::new(|| RefCell::new(None));
+
+fn conflict_name_st() -> MutableState<String> {
+    CONFLICT_NEW_NAME.with(|s| {
+        let mut s = s.borrow_mut();
+        *s.get_or_insert_with(|| mutable_state_of(String::new()))
+    })
+}
+
+fn conflict_open_st() -> MutableState<bool> {
+    CONFLICT_NAME_OPEN.with(|s| {
+        let mut s = s.borrow_mut();
+        *s.get_or_insert_with(|| mutable_state_of(true))
+    })
+}
+
+fn conflict_apply_all_st() -> MutableState<bool> {
+    CONFLICT_APPLY_ALL.with(|s| {
+        let mut s = s.borrow_mut();
+        *s.get_or_insert_with(|| mutable_state_of(false))
     })
 }
 
@@ -115,9 +148,13 @@ pub fn dialog_layer() {
 }
 
 /// 居中卡片骨架。
+///
+/// 卡片整体带一个空 `on_click`：点击卡片内的空白/文字/图标时，由这里消费掉，
+/// 不会冒泡到遮罩的 `Clickable` 触发 `Escape` 关掉对话框。卡片内的按钮自己有
+/// `on_click`，命中时仍会优先执行各自的动作。
 fn card(h: f32, content: impl Fn() + 'static) {
     let colors = theme_colors();
-    Box(
+    Clickable(
         GlassOrBg(
             Modifier::new().align(Alignment::Center).size(CARD_W, h),
             glass_spec(),
@@ -126,7 +163,7 @@ fn card(h: f32, content: impl Fn() + 'static) {
         )
         .shadow(6.0, theme::R_CARD, Color::rgba(0.0, 0.0, 0.0, 0.10))
         .border(1.0, colors.outline_variant, theme::R_CARD),
-        Alignment::TopStart,
+        || {},
         content,
     );
 }
@@ -441,20 +478,63 @@ fn open_with_card() {
                     CrossAxisAlignment::Center,
                     move || {
                         let supported = ext.is_some();
-                        open_with_checkbox(set_default, supported);
                         let label = if supported {
                             t("设为默认")
                         } else {
                             t("设为默认（同类文件）")
                         };
-                        Text(
-                            &label,
-                            theme::body(if supported {
-                                colors.on_surface
-                            } else {
-                                colors.on_surface_variant.with_alpha(0.55)
-                            }),
-                            Modifier::new().padding_ltrb(8.0, 0.0, 0.0, 0.0),
+                        // 整个「复选框 + 文案」都是同一个点击区。只让 18px 方块可点的话，
+                        // 点文字会落到遮罩上触发 Escape，看起来就是对话框自己关闭了。
+                        ctl::pressable(
+                            Modifier::new().height(24.0),
+                            4.0,
+                            supported,
+                            move || dispatch(Intent::SetOpenWithDefault(!set_default)),
+                            move || {
+                                let colors = theme_colors();
+                                let label = label.clone();
+                                let text_color = if supported {
+                                    colors.on_surface
+                                } else {
+                                    colors.on_surface_variant.with_alpha(0.55)
+                                };
+                                let mark = if set_default {
+                                    colors.primary
+                                } else {
+                                    colors.outline
+                                };
+                                let bg = if set_default {
+                                    colors.primary
+                                } else {
+                                    Color::TRANSPARENT
+                                };
+                                let fg = if supported {
+                                    colors.on_primary
+                                } else {
+                                    colors.on_primary.with_alpha(0.5)
+                                };
+                                Row(
+                                    Modifier::new(),
+                                    Arrangement::Start,
+                                    CrossAxisAlignment::Center,
+                                    move || {
+                                        Box(
+                                            Modifier::new()
+                                                .size(18.0, 18.0)
+                                                .background(bg, 3.0)
+                                                .border(1.0, mark, 3.0),
+                                            Alignment::Center,
+                                            move || {
+                                                if set_default {
+                                                    icon(IconName::Check, 12.0, fg, Modifier::new());
+                                                }
+                                            },
+                                        );
+                                        Spacer(Modifier::new().width(8.0));
+                                        Text(&label, theme::body(text_color), Modifier::new());
+                                    },
+                                );
+                            },
                         );
                         Spacer(Modifier::new().weight(1.0, false));
                         button(t("取消"), 84.0, false, || dispatch(Intent::CancelOpenWith));
@@ -503,130 +583,409 @@ fn open_with_app_row(app: crate::fs::open_with::OpenWithApp, selected: bool, is_
     );
 }
 
-fn open_with_checkbox(on: bool, enabled: bool) {
+// ══════════════════════════════ 冲突 ══════════════════════════════
+
+/// 冲突对话框里的一侧文件卡片：文档图标 + 名称 + 大小 + 上次修改时间。
+fn conflict_file_card(label: String, name: String, size: String, time: String) {
     let colors = theme_colors();
-    let mark = if on { colors.primary } else { colors.outline };
-    let bg = if on { colors.primary } else { Color::TRANSPARENT };
-    let fg = if enabled {
-        colors.on_primary
-    } else {
-        colors.on_primary.with_alpha(0.5)
-    };
-    ctl::pressable(
+    Box(
         Modifier::new()
-            .size(18.0, 18.0)
-            .background(bg, 3.0)
-            .border(1.0, mark, 3.0),
-        3.0,
-        enabled,
-        move || dispatch(Intent::SetOpenWithDefault(!on)),
+            .fill_max_width()
+            .height(76.0)
+            .background(colors.surface_container, 6.0)
+            .padding_ltrb(10.0, 8.0, 10.0, 8.0),
+        Alignment::TopStart,
         move || {
-            if on {
-                icon(IconName::Check, 12.0, fg, Modifier::new());
-            }
+            let label = label.clone();
+            let name = name.clone();
+            let size = size.clone();
+            let time = time.clone();
+            Row(
+                Modifier::new().fill_max_size(),
+                Arrangement::Start,
+                CrossAxisAlignment::Center,
+                move || {
+                    let label = label.clone();
+                    let name = name.clone();
+                    let size = size.clone();
+                    let time = time.clone();
+                    Box(
+                        Modifier::new()
+                            .size(48.0, 54.0)
+                            .background(colors.surface, 4.0)
+                            .border(1.0, colors.outline_variant, 4.0),
+                        Alignment::Center,
+                        move || {
+                            icon(IconName::File, 30.0, colors.on_surface_variant, Modifier::new());
+                        },
+                    );
+                    Spacer(Modifier::new().width(12.0));
+                    Column(
+                        Modifier::new().weight(1.0, false),
+                        Arrangement::Start,
+                        CrossAxisAlignment::Start,
+                        move || {
+                            Text(&label, theme::subtitle(colors.on_surface), Modifier::new());
+                            ctl::clip_text(
+                                &name,
+                                theme::body(colors.on_surface),
+                                280.0,
+                                0,
+                                Modifier::new().padding_ltrb(0.0, 2.0, 0.0, 0.0),
+                            );
+                            Text(
+                                &format!("{} {}", t("大小"), size),
+                                theme::caption(colors.on_surface_variant),
+                                Modifier::new().padding_ltrb(0.0, 2.0, 0.0, 0.0),
+                            );
+                            Text(
+                                &format!("{}{}", t("上次修改："), time),
+                                theme::caption(colors.on_surface_variant),
+                                Modifier::new().padding_ltrb(0.0, 2.0, 0.0, 0.0),
+                            );
+                        },
+                    );
+                },
+            );
         },
     );
 }
 
-// ══════════════════════════════ 冲突 ══════════════════════════════
-
 fn conflict_card() {
     let colors = theme_colors();
+    let dark = colors.is_dark();
     let items = state::conflict_entries();
-    let total = items.len();
-    let shown: Vec<(String, String)> = items
-        .iter()
-        .take(4)
-        .map(|(a, b)| (file_label(a), file_label(b)))
-        .collect();
-    let more = total.saturating_sub(shown.len());
-    card(272.0, move || {
-        let shown = shown.clone();
+    let Some((src, dst)) = items.first().cloned() else {
+        return;
+    };
+    let dir = dst
+        .parent()
+        .map(file_label)
+        .unwrap_or_else(|| t("目标文件夹"));
+    let target_name = file_label(&dst);
+    let title = format!("{} \"{}\" {}", t("替换"), target_name, t("文件？"));
+    let desc = format!(
+        "\"{}\"{}。{}",
+        dir,
+        t("中已经存在一个同名的文件"),
+        t("若替换它，将覆盖其内容。")
+    );
+    let (src_size, src_time) = conflict_parts(&src);
+    let (dst_size, dst_time) = conflict_parts(&dst);
+
+    // 每次换了一组冲突目标，就把输入框重置成目标文件名；用户清空后不再反复重置。
+    let init_key = dst.to_string_lossy().into_owned();
+    if CONFLICT_INIT_KEY.with(|k| k.borrow().as_deref() != Some(init_key.as_str())) {
+        conflict_name_st().set(target_name.clone());
+        conflict_open_st().set(true);
+        CONFLICT_INIT_KEY.with(|k| *k.borrow_mut() = Some(init_key));
+    }
+    let name_st = conflict_name_st();
+    let open_st = conflict_open_st();
+    let apply_st = conflict_apply_all_st();
+
+    card(470.0, move || {
+        let title = title.clone();
+        let desc = desc.clone();
+        let src = src.clone();
+        let target_name = target_name.clone();
+        let src_size = src_size.clone();
+        let src_time = src_time.clone();
+        let dst_size = dst_size.clone();
+        let dst_time = dst_time.clone();
+        let name_st = name_st.clone();
+        let open_st = open_st.clone();
+        let apply_st = apply_st.clone();
         Column(
             Modifier::new().fill_max_size(),
             Arrangement::Start,
             CrossAxisAlignment::Stretch,
             move || {
-                let shown = shown.clone();
-                heading(
-                    t("目标中存在具有相同名称的项目"),
-                    format!("{total} {}", t("项冲突。选择将应用于所有冲突项。")),
+                let title = title.clone();
+                let desc = desc.clone();
+                let src = src.clone();
+                let target_name = target_name.clone();
+                let src_size = src_size.clone();
+                let src_time = src_time.clone();
+                let dst_size = dst_size.clone();
+                let dst_time = dst_time.clone();
+                let name_st = name_st.clone();
+                let open_st = open_st.clone();
+                let apply_st = apply_st.clone();
+                // 自绘标题栏：和 Linux Mint 一样在卡片顶部给一个可关闭的标题条。
+                Row(
+                    Modifier::new()
+                        .fill_max_width()
+                        .height(34.0)
+                        .background(theme::strip(dark), 0.0)
+                        .padding_ltrb(14.0, 0.0, 10.0, 0.0),
+                    Arrangement::Start,
+                    CrossAxisAlignment::Center,
+                    move || {
+                        Text(
+                            &t("文件冲突"),
+                            theme::subtitle(colors.on_surface),
+                            Modifier::new(),
+                        );
+                        Spacer(Modifier::new().weight(1.0, false));
+                        ctl::pressable(
+                            Modifier::new().size(22.0, 22.0),
+                            4.0,
+                            true,
+                            || dispatch(Intent::CancelConflict),
+                            move || {
+                                icon(
+                                    IconName::Close,
+                                    14.0,
+                                    colors.on_surface_variant,
+                                    Modifier::new(),
+                                );
+                            },
+                        );
+                    },
                 );
                 Column(
                     Modifier::new()
                         .fill_max_width()
-                        .padding_ltrb(22.0, 6.0, 22.0, 0.0),
+                        .weight(1.0, true)
+                        .padding_ltrb(18.0, 14.0, 18.0, 14.0),
                     Arrangement::Start,
                     CrossAxisAlignment::Stretch,
                     move || {
-                        for (a, b) in shown.clone() {
+                        let title = title.clone();
+                        let desc = desc.clone();
+                        let src = src.clone();
+                        let target_name = target_name.clone();
+                        let src_size = src_size.clone();
+                        let src_time = src_time.clone();
+                        let dst_size = dst_size.clone();
+                        let dst_time = dst_time.clone();
+                        let name_st = name_st.clone();
+                        let open_st = open_st.clone();
+                        let apply_st = apply_st.clone();
+                        Row(
+                            Modifier::new().fill_max_width(),
+                            Arrangement::Start,
+                            CrossAxisAlignment::Start,
+                            move || {
+                                let title = title.clone();
+                                let desc = desc.clone();
+                                icon(
+                                    IconName::Warning,
+                                    42.0,
+                                    colors.on_surface,
+                                    Modifier::new().padding_ltrb(0.0, 2.0, 0.0, 0.0),
+                                );
+                                Spacer(Modifier::new().width(12.0));
+                                Column(
+                                    Modifier::new().weight(1.0, false),
+                                    Arrangement::Start,
+                                    CrossAxisAlignment::Start,
+                                    move || {
+                                        Text(
+                                            &title,
+                                            theme::subtitle(colors.on_surface),
+                                            Modifier::new(),
+                                        );
+                                        Text(
+                                            &desc,
+                                            theme::body(colors.on_surface_variant),
+                                            Modifier::new().padding_ltrb(0.0, 6.0, 0.0, 0.0),
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                        Spacer(Modifier::new().height(14.0));
+                        // Linux Mint 的语义：上-card 是目标处现存的文件（会被覆盖的那个），
+                        // 下-card 是要复制过来的源文件。
+                        conflict_file_card(
+                            t("原文件"),
+                            target_name.clone(),
+                            dst_size,
+                            dst_time,
+                        );
+                        Spacer(Modifier::new().height(8.0));
+                        conflict_file_card(
+                            t("替换为"),
+                            file_label(&src),
+                            src_size.clone(),
+                            src_time.clone(),
+                        );
+
+                        Spacer(Modifier::new().height(12.0));
+                        let open = open_st.get();
+                        ctl::pressable(
+                            Modifier::new().fill_max_width().height(24.0),
+                            4.0,
+                            true,
+                            {
+                                let st = open_st.clone();
+                                move || st.set(!open)
+                            },
+                            move || {
+                                Row(
+                                    Modifier::new().fill_max_width(),
+                                    Arrangement::Start,
+                                    CrossAxisAlignment::Center,
+                                    move || {
+                                        icon(
+                                            if open {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            },
+                                            12.0,
+                                            colors.on_surface_variant,
+                                            Modifier::new(),
+                                        );
+                                        Text(
+                                            &t("为目标选择一个新名称(S)"),
+                                            theme::body(colors.on_surface),
+                                            Modifier::new().padding_ltrb(4.0, 0.0, 0.0, 0.0),
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                        if open {
+                            Spacer(Modifier::new().height(6.0));
+                            let reset_name = target_name.clone();
+                            let reset_st = name_st.clone();
                             Row(
-                                Modifier::new().fill_max_width().height(24.0),
+                                Modifier::new().fill_max_width(),
                                 Arrangement::Start,
                                 CrossAxisAlignment::Center,
                                 move || {
-                                    icon(
-                                        IconName::Warning,
-                                        13.0,
-                                        colors.on_surface_variant,
-                                        Modifier::new(),
+                                    let field_box = add_node(
+                                        Policy::Box(Alignment::CenterStart),
+                                        Modifier::new()
+                                            .weight(1.0, false)
+                                            .height(30.0)
+                                            .background(colors.surface_container_high, 4.0)
+                                            .padding_ltrb(8.0, 0.0, 8.0, 0.0),
                                     );
-                                    ctl::clip_text(
-                                        &a,
-                                        theme::body(colors.on_surface_variant),
-                                        150.0,
-                                        0,
-                                        Modifier::new().padding_ltrb(8.0, 0.0, 0.0, 0.0),
-                                    );
-                                    icon(
-                                        IconName::ChevronRight,
-                                        11.0,
-                                        colors.on_surface_variant,
-                                        Modifier::new(),
-                                    );
-                                    ctl::clip_text(
-                                        &b,
-                                        theme::body(colors.on_surface),
-                                        190.0,
-                                        0,
-                                        Modifier::new().padding_ltrb(6.0, 0.0, 0.0, 0.0),
-                                    );
+                                    {
+                                        let field_id = field_box.clone();
+                                        with_content_scope(field_id.clone(), move || {
+                                            BareTextField(
+                                                reset_st,
+                                                "",
+                                                Modifier::new().fill_max_width(),
+                                            );
+                                            // 输入框埋在卡片里，真实点击可能落在 box 上；把点击
+                                            // 按坐标转交给输入框，否则卡片的空点击区会吞掉它。
+                                            let field = field_id
+                                                .borrow()
+                                                .children
+                                                .first()
+                                                .and_then(|row| {
+                                                    row.borrow().children.first().cloned()
+                                                });
+                                            if let Some(field) = field {
+                                                field_id.borrow_mut().on_click = Some(Box::new(
+                                                    move || {
+                                                        let (fx, fy, fw, fh) =
+                                                            node_abs_rect(field.clone());
+                                                        let (px, py) = last_pointer_global();
+                                                        let lx = (px - fx).clamp(0.0, fw.max(1.0));
+                                                        let ly = (py - fy).clamp(0.0, fh.max(1.0));
+                                                        dispatch_click_at(field.clone(), lx, ly);
+                                                    },
+                                                ));
+                                            }
+                                        });
+                                    }
+                                    Spacer(Modifier::new().width(8.0));
+                                    button(t("重置"), 64.0, false, {
+                                        let st = name_st.clone();
+                                        let name = reset_name.clone();
+                                        move || st.set(name.clone())
+                                    });
                                 },
                             );
                         }
-                        if more > 0 {
-                            Text(
-                                &format!("{} {more} {}", t("以及另外"), t("项")),
-                                theme::caption(colors.on_surface_variant),
-                                Modifier::new().padding_ltrb(21.0, 2.0, 0.0, 0.0),
-                            );
-                        }
-                    },
-                );
-                Spacer(Modifier::new().weight(1.0, false));
-                Row(
-                    Modifier::new()
-                        .fill_max_width()
-                        .padding_ltrb(22.0, 8.0, 22.0, 16.0),
-                    Arrangement::End,
-                    CrossAxisAlignment::Center,
-                    move || {
-                        button(t("跳过"), 84.0, false, || {
-                            dispatch(Intent::ResolveConflict(ConflictPolicy::Skip))
-                        });
-                        Spacer(Modifier::new().width(8.0));
-                        button(t("覆盖"), 84.0, false, || {
-                            dispatch(Intent::ResolveConflict(ConflictPolicy::Overwrite))
-                        });
-                        Spacer(Modifier::new().width(8.0));
-                        button(t("保留两者"), 92.0, true, || {
-                            dispatch(Intent::ResolveConflict(ConflictPolicy::KeepBoth))
-                        });
-                        Spacer(Modifier::new().width(8.0));
-                        // 取消 = 放弃这次粘贴，什么都不做（与 Esc / 点遮罩一致）。
-                        button(t("取消"), 76.0, false, || {
-                            dispatch(Intent::CancelConflict)
-                        });
+
+                        Spacer(Modifier::new().height(8.0));
+                        let checked = apply_st.get();
+                        ctl::pressable(
+                            Modifier::new().fill_max_width().height(22.0),
+                            4.0,
+                            true,
+                            {
+                                let st = apply_st.clone();
+                                move || st.set(!checked)
+                            },
+                            move || {
+                                Row(
+                                    Modifier::new().fill_max_width(),
+                                    Arrangement::Start,
+                                    CrossAxisAlignment::Center,
+                                    move || {
+                                        if checked {
+                                            icon(
+                                                IconName::Check,
+                                                14.0,
+                                                colors.primary,
+                                                Modifier::new(),
+                                            );
+                                        } else {
+                                            Canvas(
+                                                Modifier::new().size(14.0, 14.0),
+                                                move |b, x, y, w, h| {
+                                                    b.stroke_rrect(
+                                                        x + 1.0,
+                                                        y + 1.0,
+                                                        w - 2.0,
+                                                        h - 2.0,
+                                                        2.0,
+                                                        colors.outline_variant,
+                                                        1.5,
+                                                    );
+                                                },
+                                            );
+                                        }
+                                        Text(
+                                            &t("将此操作应用到所有文件"),
+                                            theme::body(colors.on_surface_variant),
+                                            Modifier::new().padding_ltrb(6.0, 0.0, 0.0, 0.0),
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                        // 当前传输本来就按整批策略执行，勾选状态由 UI 保存，选择对全部冲突项生效。
+                        Spacer(Modifier::new().weight(1.0, false));
+                        Row(
+                            Modifier::new().fill_max_width(),
+                            Arrangement::End,
+                            CrossAxisAlignment::Center,
+                            move || {
+                                button(t("取消(C)"), 78.0, false, || {
+                                    dispatch(Intent::CancelConflict)
+                                });
+                                Spacer(Modifier::new().width(8.0));
+                                button(t("跳过(S)"), 78.0, false, || {
+                                    dispatch(Intent::ResolveConflict(ConflictPolicy::Skip))
+                                });
+                                Spacer(Modifier::new().width(8.0));
+                                button(t("就地复制(U)"), 104.0, false, || {
+                                    dispatch(Intent::ResolveConflict(ConflictPolicy::KeepBoth))
+                                });
+                                Spacer(Modifier::new().width(8.0));
+                                let st = name_st.clone();
+                                let original = target_name.clone();
+                                button(t("替换"), 70.0, true, move || {
+                                    let typed = st.read_clone();
+                                    let policy = if typed.trim().is_empty() || typed == original {
+                                        ConflictPolicy::Overwrite
+                                    } else {
+                                        ConflictPolicy::CustomName(typed)
+                                    };
+                                    dispatch(Intent::ResolveConflict(policy));
+                                });
+                            },
+                        );
                     },
                 );
             },
@@ -634,10 +993,39 @@ fn conflict_card() {
     });
 }
 
-fn file_label(p: &std::path::Path) -> String {
+fn file_label(p: &Path) -> String {
     p.file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.to_string_lossy().into_owned())
+}
+
+/// 冲突项的「大小、时间」两行摘要。
+///
+/// 优先用文件系统报告的创建时间；某些平台（如 Linux 的旧内核）不支持 birthtime，
+/// 这时退回修改时间，至少让用户能看出两个同名文件是不是同一份。
+fn conflict_parts(p: &Path) -> (String, String) {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return ("—".to_string(), String::new());
+    };
+    let size = human_size(meta.len(), meta.is_dir());
+    let time = meta
+        .created()
+        .or_else(|_| meta.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| format_mtime_locale(d.as_millis() as i64))
+        .unwrap_or_default();
+    (size, time)
+}
+
+#[cfg(test)]
+fn conflict_detail(p: &Path) -> String {
+    let (size, time) = conflict_parts(p);
+    if time.is_empty() {
+        size
+    } else {
+        format!("{size} · {time}")
+    }
 }
 
 // ══════════════════════════════ 永久删除确认 ══════════════════════════════
@@ -1091,5 +1479,97 @@ mod tests {
             .any(|c| matches!(c, DrawCmd::Text { text, .. } if text == "文本编辑器")));
 
         state::with_model(|m| m.open_with = None);
+    }
+
+    #[test]
+    fn conflict_card_draws_size_and_time_for_both_sides() {
+        let _guard = state::UI_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "filemgr-conflict-card-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("same.iso");
+        let dst = dir.join("other").join("same.iso");
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&src, vec![0u8; 2048]).unwrap();
+        std::fs::write(&dst, vec![0u8; 4096]).unwrap();
+
+        state::with_model(|m| {
+            m.conflict = Some(state::ConflictReq {
+                items: vec![(src.clone(), dst.clone())],
+                op: crate::mvi::PendingOp {
+                    kind: ClipKind::Copy,
+                    items: vec![src.clone()],
+                    dest: dst.parent().unwrap().to_path_buf(),
+                },
+            });
+        });
+        let root = create_root_node(Alignment::TopStart);
+        let comp = Composition::new(root.clone());
+        comp.set_content(|| {
+            MaterialTheme(ColorScheme::light(), || {
+                conflict_card();
+            });
+        });
+        perform_layout(root.clone(), Constraints::tight(800.0, 600.0));
+        advance_frame(1.0 / 60.0);
+        Recomposer::recompose_pending();
+        let cmds = draw_tree(root);
+        let texts: Vec<&str> = cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let at = |needle: &str| {
+            texts
+                .iter()
+                .position(|s| s.contains(needle))
+                .unwrap_or_else(|| panic!("应绘制 {needle}: {texts:?}"))
+        };
+        // 「原文件」是目标处的旧文件（4 KB），「替换为」是即将写入的源文件（2 KB）。
+        let original = at("原文件");
+        let old_size = at("4.00 KB");
+        let replacement = at("替换为");
+        let new_size = at("2.00 KB");
+        assert!(
+            original < old_size && old_size < replacement && replacement < new_size,
+            "原文件/替换为对应反了: {texts:?}"
+        );
+        assert!(
+            texts.iter().filter(|s| s.contains("上次修改：")).count() >= 2,
+            "两侧都应显示创建/修改时间: {texts:?}"
+        );
+
+        state::with_model(|m| m.conflict = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_detail_shows_size_and_time() {
+        let dir = std::env::temp_dir().join(format!(
+            "filemgr-conflict-detail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.bin");
+        std::fs::write(&file, vec![0u8; 2048]).unwrap();
+
+        let detail = conflict_detail(&file);
+        assert!(detail.starts_with("2.00 KB"), "大小应在最前: {detail}");
+        assert!(detail.contains(" · "), "应带创建/修改时间: {detail}");
+        assert_eq!(conflict_detail(&dir.join("missing.bin")), "—");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
