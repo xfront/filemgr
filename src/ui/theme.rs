@@ -1,17 +1,21 @@
 //! Win11 观感的尺寸、配色与文本层级。
 
 use compose::layout::{TextStyle, measure_text_with_measurer};
-use compose::material::ColorScheme;
+use compose::material::{ColorScheme, theme_colors};
 use compose::prelude::Color;
 
 // ── 尺寸 ──
 pub const TAB_STRIP_H: f32 = 40.0;
+/// 自绘窗口按钮的宽度（最小化 / 最大化 / 关闭），和标签页同一行。
+pub const CAPTION_W: f32 = 46.0;
 pub const TOOLBAR_H: f32 = 46.0;
 pub const ADDR_H: f32 = 40.0;
 pub const HEADER_H: f32 = 31.0;
 pub const ROW_H: f32 = 29.0;
 pub const STATUS_H: f32 = 26.0;
 pub const SIDEBAR_W: f32 = 210.0;
+/// 文件视图内部内容的左右留白：行/列头/格子背景与外部容器仍满宽，只内缩图标和文字。
+pub const VIEW_PAD_X: f32 = 12.0;
 pub const SIDE_ITEM_H: f32 = 31.0;
 pub const PREVIEW_W: f32 = 300.0;
 /// 标签页固定宽度（LazyRow 需要常量行宽）。
@@ -20,76 +24,107 @@ pub const TAB_W: f32 = 200.0;
 /// 详细信息视图的列宽（名称列吃剩余宽度）。
 pub const COL_DATE_W: f32 = 148.0;
 pub const COL_TYPE_W: f32 = 116.0;
+pub const COL_PERM_W: f32 = 96.0;
+pub const COL_OWNER_W: f32 = 104.0;
 pub const COL_SIZE_W: f32 = 104.0;
 /// 名称列文字起点：行左内边距 + 图标 + 间距。
 pub const NAME_X: f32 = 38.0;
 pub const ROW_PAD_R: f32 = 14.0;
 /// 重命名编辑框需要让开的右侧列宽。
-pub const RENAME_RIGHT: f32 = COL_DATE_W + COL_TYPE_W + COL_SIZE_W + ROW_PAD_R;
+pub const RENAME_RIGHT: f32 =
+    COL_DATE_W + COL_TYPE_W + COL_PERM_W + COL_OWNER_W + COL_SIZE_W + ROW_PAD_R;
 
-pub const R_TAB: f32 = 7.0;
 pub const R_FIELD: f32 = 5.0;
 pub const R_CARD: f32 = 7.0;
 
-pub fn accent(dark: bool) -> Color {
-    if dark { Color::hex(0x4CC2FF) } else { Color::hex(0x0067C4) }
+pub fn accent(_dark: bool) -> Color {
+    theme_colors().primary
 }
 
-/// 把 M3 预设调成 Win11 的浅灰蓝配色；保留字段结构，控件默认色仍可用。
-pub fn scheme(dark: bool) -> ColorScheme {
-    let mut s = if dark { ColorScheme::dark() } else { ColorScheme::light() };
-    s.primary = accent(dark);
-    s.on_primary = if dark { Color::hex(0x000000) } else { Color::WHITE };
-    s.Surface = if dark { Color::hex(0x202124) } else { Color::hex(0xFFFFFF) };
-    s.on_surface = if dark { Color::hex(0xF3F3F3) } else { Color::hex(0x1B1B1B) };
-    s.on_surface_variant = if dark { Color::hex(0xBDBDBD) } else { Color::hex(0x606060) };
-    s.surface_container = if dark { Color::hex(0x2B2C2F) } else { Color::hex(0xF3F3F3) };
-    s.surface_container_low = if dark { Color::hex(0x26272A) } else { Color::hex(0xFAFAFA) };
-    s.surface_container_lowest = if dark { Color::hex(0x1F2023) } else { Color::WHITE };
-    s.surface_container_high = if dark { Color::hex(0x333438) } else { Color::hex(0xEDEDED) };
-    s.surface_container_highest = if dark { Color::hex(0x3C3D41) } else { Color::hex(0xE5E5E5) };
-    s.outline_variant = if dark { Color::hex(0x3F4145) } else { Color::hex(0xE3E3E3) };
-    s.secondary_container = if dark { Color::hex(0x2F3E51) } else { Color::hex(0xE5F1FB) };
-    s
+/// 可选主题：0 = Material 3 基线，1.. = Story 同款内置色板。
+/// 下标即外部配置 `theme` 的值，和 `scheme_for` 的语义保持一致。
+pub struct ThemeDef {
+    pub name: &'static str,
+    pub seed: Option<Color>,
 }
 
-/// 条带（标签栏 / 工具栏 / 地址栏）底色，比正文略灰。
-pub fn strip(dark: bool) -> Color {
-    if dark { Color::hex(0x27282B) } else { Color::hex(0xF3F3F3) }
+pub const THEMES: &[ThemeDef] = &[
+    ThemeDef {
+        name: "Material 3",
+        seed: None,
+    },
+    ThemeDef {
+        name: "Violet",
+        seed: Some(Color::hex(0x6750A4)),
+    },
+    ThemeDef {
+        name: "Ocean",
+        seed: Some(Color::hex(0x00639B)),
+    },
+    ThemeDef {
+        name: "Forest",
+        seed: Some(Color::hex(0x3E6837)),
+    },
+    ThemeDef {
+        name: "Amber",
+        seed: Some(Color::hex(0x8B5000)),
+    },
+    ThemeDef {
+        name: "Rose",
+        seed: Some(Color::hex(0x9A4058)),
+    },
+];
+
+/// 与 `examples/story/shell.rs::scheme_for` 一一对应：基线主题不额外改色，
+/// 其余用 `from_seed` 生成完整色板（面和容器色都会变，肉眼可见）。
+pub fn scheme(dark: bool, id: usize) -> ColorScheme {
+    match THEMES.get(id).and_then(|t| t.seed) {
+        None => {
+            if dark {
+                ColorScheme::dark()
+            } else {
+                ColorScheme::light()
+            }
+        }
+        Some(seed) => ColorScheme::from_seed(seed, dark),
+    }
 }
 
-/// 侧栏底色（Win11 侧栏与正文同白，靠分隔线区分）。
-pub fn sidebar_bg(dark: bool) -> Color {
-    if dark { Color::hex(0x202124) } else { Color::hex(0xF7F7F7) }
+/// 条带底色：跟随主题容器色，不再是写死的 Win11 灰。
+pub fn strip(_dark: bool) -> Color {
+    theme_colors().surface_container
+}
+
+/// 侧栏底色：跟随主题低一级容器色。
+pub fn sidebar_bg(_dark: bool) -> Color {
+    theme_colors().surface_container_low
 }
 
 pub fn hover(dark: bool) -> Color {
-    if dark { Color::rgba(1.0, 1.0, 1.0, 0.06) } else { Color::rgba(0.0, 0.0, 0.0, 0.037) }
+    if dark {
+        Color::rgba(1.0, 1.0, 1.0, 0.06)
+    } else {
+        Color::rgba(0.0, 0.0, 0.0, 0.04)
+    }
 }
 
 /// 键盘焦点行的描边色。
 pub fn focus_ring(dark: bool) -> Color {
-    if dark { Color::rgba(1.0, 1.0, 1.0, 0.42) } else { Color::rgba(0.0, 0.0, 0.0, 0.4) }
-}
-
-/// 选中行底色：窗口内焦点态用淡蓝，无焦点时用中性灰（Win11 语义）。
-pub fn selected(focused: bool, dark: bool) -> Color {
-    if focused {
-        if dark { Color::hex(0x343941) } else { Color::hex(0xE5F1FB) }
-    } else if dark {
-        Color::hex(0x2D2E31)
+    if dark {
+        Color::rgba(1.0, 1.0, 1.0, 0.42)
     } else {
-        Color::hex(0xF0F0F0)
+        Color::rgba(0.0, 0.0, 0.0, 0.4)
     }
 }
 
-/// 橡皮筋框选：半透明主题色填充 + 一圈细边（Win11 同款）。
-pub fn band(dark: bool) -> Color {
-    if dark { Color::rgba(0.42, 0.62, 0.94, 0.18) } else { Color::rgba(0.24, 0.49, 0.86, 0.12) }
-}
-
-pub fn band_edge(dark: bool) -> Color {
-    if dark { Color::rgba(0.62, 0.78, 1.0, 0.75) } else { Color::rgba(0.36, 0.54, 0.84, 0.85) }
+/// 选中行底色：焦点态用主题 primary_container，无焦点用中性容器色。
+pub fn selected(focused: bool, _dark: bool) -> Color {
+    let c = theme_colors();
+    if focused {
+        c.primary_container
+    } else {
+        c.surface_container_high
+    }
 }
 
 // ── 文本层级 ──
@@ -143,6 +178,6 @@ pub fn text_width(text: &str, style: &TextStyle) -> f32 {
 
 /// 文本行高（未显式设置时按字号的 1.35 估）。
 pub fn line_height(style: &TextStyle) -> f32 {
-    let th = style.size;
+    let th = style.size.value();
     style.line_height.unwrap_or(th * 1.35)
 }

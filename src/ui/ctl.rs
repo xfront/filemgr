@@ -4,13 +4,13 @@
 //! 「方角 4px、悬停淡灰、图标 + 文本」的扁平按钮，故在这里自己搭。
 
 use compose::layout::{
-    Alignment, Arrangement, CrossAxisAlignment, DrawBuilder, Modifier, NodeId, Policy, Row,
+    Alignment, Arrangement, CrossAxisAlignment, DrawBuilder, Modifier, NodeRef, Policy, Row,
     TextStyle, add_node, dispatch_click_at, with_content_scope,
 };
 use compose::material::{IconName, icon, theme_colors};
 use compose::prelude::Color;
-use compose::runtime::{mutableStateOf, remember, with_rt_pub};
-use compose_material::widgets::{InputSelectAll, Text};
+use compose::runtime::{mutable_state_of, remember};
+use compose::material::widgets::{InputSelectAll, Text};
 
 use super::theme;
 
@@ -18,8 +18,15 @@ use super::theme;
 ///
 /// 引擎只在点击时聚焦文本框：F2 / Ctrl+L 这类键盘入口没有点击，不补这一下的话
 /// 按键会落到列表导航上，输入法也写不进框里。只在编辑框出现的首帧调用。
-pub fn grab_field(box_id: NodeId) {
-    let field = with_rt_pub(|rt| rt.nodes[box_id.index()].children.first().copied());
+pub fn grab_field(box_id: NodeRef) {
+    // 文本框可能排在缩略图后面（为了绘制层级），按 text_value 找它而不是取第一个孩子。
+    let field = box_id
+        .borrow()
+        .children
+        .iter()
+        .rev()
+        .find(|id| id.borrow().text_value.is_some())
+        .cloned();
     let Some(field) = field else { return };
     dispatch_click_at(field, 0.0, 0.0);
     InputSelectAll();
@@ -32,8 +39,8 @@ pub fn pressable(
     enabled: bool,
     on_click: impl FnMut() + 'static,
     content: impl Fn() + 'static,
-) -> NodeId {
-    let hovered = remember(|| mutableStateOf(false));
+) -> NodeRef {
+    let hovered = remember(|| mutable_state_of(false));
     let dark = theme_colors().is_dark();
     let is_h = hovered.get();
     let bg = if enabled && is_h {
@@ -41,13 +48,20 @@ pub fn pressable(
     } else {
         Color::TRANSPARENT
     };
-    let id = add_node(Policy::Box(Alignment::Center), modifier.background(bg, radius));
-    with_rt_pub(|rt| {
-        let n = &mut rt.nodes[id.index()];
-        n.on_click = if enabled { Some(Box::new(on_click)) } else { None };
+    let id = add_node(
+        Policy::Box(Alignment::Center),
+        modifier.background(bg, radius),
+    );
+    {
+        let mut n = id.borrow_mut();
+        n.on_click = if enabled {
+            Some(Box::new(on_click))
+        } else {
+            None
+        };
         n.hover_handler = Some(Box::new(move |e| hovered.set(e)));
-    });
-    with_content_scope(id, content);
+    }
+    with_content_scope(id.clone(), content);
     id
 }
 
@@ -57,9 +71,13 @@ pub fn tool_button(
     ic: Option<IconName>,
     enabled: bool,
     on_click: impl FnMut() + 'static,
-) -> NodeId {
+) -> NodeRef {
     let colors = theme_colors();
-    let fg = if enabled { colors.on_surface } else { colors.on_surface_variant.with_alpha(0.45) };
+    let fg = if enabled {
+        colors.on_surface
+    } else {
+        colors.on_surface_variant.with_alpha(0.45)
+    };
     let l = label.to_string();
     pressable(
         Modifier::new().height(32.0).padding_hv(9.0, 0.0),
@@ -90,9 +108,18 @@ pub fn tool_button(
 }
 
 /// 纯图标按钮（返回 / 前进 / 向上 / 新建标签）。
-pub fn icon_button(ic: IconName, size: f32, enabled: bool, on_click: impl FnMut() + 'static) -> NodeId {
+pub fn icon_button(
+    ic: IconName,
+    size: f32,
+    enabled: bool,
+    on_click: impl FnMut() + 'static,
+) -> NodeRef {
     let colors = theme_colors();
-    let fg = if enabled { colors.on_surface } else { colors.on_surface_variant.with_alpha(0.4) };
+    let fg = if enabled {
+        colors.on_surface
+    } else {
+        colors.on_surface_variant.with_alpha(0.4)
+    };
     pressable(
         Modifier::new().size(size, size),
         4.0,
@@ -103,11 +130,7 @@ pub fn icon_button(ic: IconName, size: f32, enabled: bool, on_click: impl FnMut(
 }
 
 /// 带下拉箭头的图标按钮（排序 / 查看）。
-pub fn menu_button(
-    label: &str,
-    ic: IconName,
-    on_click: impl FnMut() + 'static,
-) -> NodeId {
+pub fn menu_button(label: &str, ic: IconName, on_click: impl FnMut() + 'static) -> NodeRef {
     let colors = theme_colors();
     let fg = colors.on_surface;
     let l = label.to_string();
@@ -124,8 +147,17 @@ pub fn menu_button(
                 CrossAxisAlignment::Center,
                 move || {
                     icon(ic, 15.0, fg, Modifier::new());
-                    Text(l.clone(), theme::body(fg), Modifier::new().padding_ltrb(6.0, 0.0, 4.0, 0.0));
-                    icon(IconName::ChevronDown, 10.0, colors.on_surface_variant, Modifier::new());
+                    Text(
+                        l.clone(),
+                        theme::body(fg),
+                        Modifier::new().padding_ltrb(6.0, 0.0, 4.0, 0.0),
+                    );
+                    icon(
+                        IconName::ChevronDown,
+                        10.0,
+                        colors.on_surface_variant,
+                        Modifier::new(),
+                    );
                 },
             );
         },
@@ -134,24 +166,22 @@ pub fn menu_button(
 
 /// 定宽单行文本：超宽处折成省略号（引擎的 Text 只会换行，列表/标签页需要截断）。
 /// `align`：0 左、1 中、2 右。
-pub fn clip_text(text: &str, style: TextStyle, w: f32, align: u8, modifier: Modifier) -> NodeId {
+pub fn clip_text(text: &str, style: TextStyle, w: f32, align: u8, modifier: Modifier) -> NodeRef {
     let t = text.to_string();
     let id = add_node(Policy::Leaf, modifier.width(w));
-    with_rt_pub(move |rt| {
-        rt.nodes[id.index()].draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, _dw, h| {
-            let shown = theme::ellipsize(&t, &style, w);
-            let tw = theme::text_width(&shown, &style);
-            let lh = theme::line_height(&style);
-            let th = style.size;
-            let ty = y + (h - lh) * 0.5;
-            let tx = match align {
-                1 => x + (w - tw).max(0.0) * 0.5,
-                2 => x + (w - tw).max(0.0),
-                _ => x,
-            };
-            b.draw_text(tx, ty, &shown, &style, w.max(th));
-        }));
-    });
+    id.borrow_mut().draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, _dw, h| {
+        let shown = theme::ellipsize(&t, &style, w);
+        let tw = theme::text_width(&shown, &style);
+        let lh = theme::line_height(&style);
+        let th = style.size.value();
+        let ty = y + (h - lh) * 0.5;
+        let tx = match align {
+            1 => x + (w - tw).max(0.0) * 0.5,
+            2 => x + (w - tw).max(0.0),
+            _ => x,
+        };
+        b.draw_text(tx, ty, &shown, &style, w.max(th));
+    }));
     id
 }
 
@@ -175,9 +205,4 @@ pub fn hdiv() {
             .height(1.0)
             .background(colors.outline_variant, 0.0),
     );
-}
-
-/// 圆角色块（拖放/徽标占位、进度条底）。
-pub fn fill(m: Modifier, color: Color, radius: f32) -> NodeId {
-    add_node(Policy::Leaf, m.background(color, radius))
 }

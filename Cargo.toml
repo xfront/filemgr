@@ -3,6 +3,7 @@ name = "filemgr"
 version = "0.1.0"
 edition = "2024"
 description = "Win11 风格多标签文件管理器（基于 compose-rs）"
+license = "MIT"
 publish = false
 
 [workspace]
@@ -12,22 +13,32 @@ name = "filemgr"
 path = "src/main.rs"
 
 [dependencies]
-compose = { package = "rustmp", path = "../compose-rs/crates/compose" }
-compose-material = { package = "rustmp-material", path = "../compose-rs/crates/compose-material" }
+compose = { package = "rustmp", version = "0.1.5" }
+#compose = { package = "rustmp", path = "../compose-rs/crates/rustmp" }
 # 与 compose 同一版本，仅用于装配应用本地字体集合（见 src/fonts.rs）。
-valo = "0.26"
+valo = "0.27"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Com",
-    "Win32_System_SystemInformation",
     "Win32_System_Time",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Security_Authorization",
 ] }
+
+# POSIX 卷容量（statvfs）。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Linux 剪贴板所有权：需要 arboard 的 SetExtLinux 让内容在 drop 前被管理器读到。
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 
 [profile.dev]
 opt-level = 1

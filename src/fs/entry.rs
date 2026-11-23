@@ -3,6 +3,12 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+/// 同一目录里 uid 高度重复，用户名查询（getpwuid）按 uid 缓存一次即可。
+/// 后台扫描线程也会读，因此用 Mutex 共享，而不是每线程一份。
+static OWNER_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u32, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 /// 列表里的一行（文件 / 文件夹）。全部为值类型，可在后台线程与 UI 线程之间搬运。
 #[derive(Clone, Debug)]
 pub struct FsEntry {
@@ -14,6 +20,12 @@ pub struct FsEntry {
     pub size: u64,
     /// 修改时间（Unix 毫秒）。
     pub mtime_ms: i64,
+    /// 创建时间（Unix 毫秒，取不到为 0）。
+    pub created_ms: i64,
+    /// 文件所有者（Unix 用户名 / uid，Windows 账户名）。
+    pub owner: String,
+    /// 权限摘要（Unix 十位 mode，Windows 只读/可写）。
+    pub permissions: String,
     /// 小写扩展名（不含点），目录为空串。
     pub ext: String,
     /// 虚拟条目（如「此电脑」页里的驱动器）没有真实磁盘大小。
@@ -38,6 +50,9 @@ impl FsEntry {
             hidden: false,
             size: 0,
             mtime_ms,
+            created_ms: 0,
+            owner: String::new(),
+            permissions: String::new(),
             ext: String::new(),
             virtual_item: true,
             virtual_type: Some(type_text.to_string()),
@@ -53,7 +68,8 @@ impl FsEntry {
     }
 
     pub fn kind(&self) -> Glyph {
-        self.glyph.unwrap_or_else(|| glyph_of(&self.ext, self.is_dir))
+        self.glyph
+            .unwrap_or_else(|| glyph_of(&self.ext, self.is_dir))
     }
 
     pub fn type_name(&self) -> String {
@@ -75,6 +91,7 @@ pub enum Glyph {
     Home,
     Desktop,
     Download,
+    Trash,
     Document,
     Picture,
     Music,
@@ -99,21 +116,22 @@ pub fn glyph_of(ext: &str, is_dir: bool) -> Glyph {
     }
     match ext {
         "" => Glyph::Unknown,
-        "txt" | "md" | "log" | "ini" | "cfg" | "conf" | "json" | "xml" | "yaml" | "yml" | "toml" => {
-            Glyph::Text
-        }
+        "txt" | "md" | "log" | "ini" | "cfg" | "conf" | "json" | "xml" | "yaml" | "yml"
+        | "toml" => Glyph::Text,
         "rs" | "go" | "py" | "js" | "ts" | "jsx" | "tsx" | "c" | "h" | "cpp" | "hpp" | "java"
         | "kt" | "swift" | "rb" | "php" | "sh" | "bat" | "cmd" | "ps1" | "sql" | "html" | "css" => {
             Glyph::Code
         }
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tiff" | "heic" | "avif" | "jxl" => {
-            Glyph::Picture
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tiff" | "heic"
+        | "avif" | "jxl" => Glyph::Picture,
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma" | "mid" | "midi" => {
+            Glyph::Music
         }
-        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma" | "mid" | "midi" => Glyph::Music,
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "ts_video" => Glyph::Video,
-        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" | "apk" | "jar" => {
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" | "apk" | "jar" => {
             Glyph::Archive
         }
+        "iso" => Glyph::Disk,
         "exe" | "msi" | "app" | "com" => Glyph::Exec,
         "pdf" => Glyph::Pdf,
         "doc" | "docx" | "rtf" | "odt" => Glyph::Word,
@@ -136,11 +154,12 @@ pub fn type_name_of(ext: &str) -> String {
         | "kt" | "swift" | "rb" | "php" | "sql" => "源代码文件",
         "sh" | "bat" | "cmd" | "ps1" => "脚本文件",
         "html" | "css" => "网页文件",
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tiff" | "heic" | "avif" | "jxl" => {
-            "图片文件"
-        }
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tiff" | "heic" | "avif"
+        | "jxl" => "图片文件",
         "svg" => "可缩放矢量图形",
-        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma" | "mid" | "midi" => "音频文件",
+        "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" | "wma" | "mid" | "midi" => {
+            "音频文件"
+        }
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" => "视频文件",
         "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" => "压缩文件",
         "iso" => "光盘映像文件",
@@ -166,6 +185,8 @@ pub enum SortKey {
     Modified,
     Type,
     Size,
+    Permissions,
+    Owner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,7 +198,11 @@ pub struct SortSpec {
 
 impl Default for SortSpec {
     fn default() -> Self {
-        Self { key: SortKey::Name, asc: true, folders_first: true }
+        Self {
+            key: SortKey::Name,
+            asc: true,
+            folders_first: true,
+        }
     }
 }
 
@@ -219,17 +244,29 @@ fn cmp_nat(a: &str, b: &str) -> Ordering {
 /// 两条目按 `spec` 比较（列表排序与表头点击都走这里）。
 pub fn cmp_entries(a: &FsEntry, b: &FsEntry, spec: SortSpec) -> Ordering {
     if spec.folders_first && a.is_dir != b.is_dir {
-        return if a.is_dir { Ordering::Less } else { Ordering::Greater };
+        return if a.is_dir {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
     }
     let o = match spec.key {
         SortKey::Name => cmp_nat(&a.name, &b.name),
         SortKey::Modified => a.mtime_ms.cmp(&b.mtime_ms),
-        SortKey::Type => cmp_nat(&a.type_name(), &b.type_name())
-            .then_with(|| cmp_nat(&a.name, &b.name)),
+        SortKey::Type => {
+            cmp_nat(&a.type_name(), &b.type_name()).then_with(|| cmp_nat(&a.name, &b.name))
+        }
         SortKey::Size => {
-            let (sa, sb) = (if a.size_known { a.size } else { 0 }, if b.size_known { b.size } else { 0 });
+            let (sa, sb) = (
+                if a.size_known { a.size } else { 0 },
+                if b.size_known { b.size } else { 0 },
+            );
             sa.cmp(&sb).then_with(|| cmp_nat(&a.name, &b.name))
         }
+        SortKey::Permissions => {
+            cmp_nat(&a.permissions, &b.permissions).then_with(|| cmp_nat(&a.name, &b.name))
+        }
+        SortKey::Owner => cmp_nat(&a.owner, &b.owner).then_with(|| cmp_nat(&a.name, &b.name)),
     };
     if spec.asc { o } else { o.reverse() }
 }
@@ -270,7 +307,10 @@ impl Category {
         match self {
             Self::All => true,
             Self::Folder => e.is_dir,
-            Self::Document => matches!(e.kind(), Glyph::Text | Glyph::Pdf | Glyph::Word | Glyph::Excel | Glyph::Ppt),
+            Self::Document => matches!(
+                e.kind(),
+                Glyph::Text | Glyph::Pdf | Glyph::Word | Glyph::Excel | Glyph::Ppt
+            ),
             Self::Image => e.kind() == Glyph::Picture,
             Self::Music => e.kind() == Glyph::Music,
             Self::Video => e.kind() == Glyph::Video,
@@ -287,7 +327,11 @@ pub fn matches_query(e: &FsEntry, query: &str) -> bool {
     }
     let q = query.trim().to_lowercase();
     if q.starts_with('.') || q.contains('*') {
-        let pat = if q.starts_with('.') { format!("*{q}") } else { q.clone() };
+        let pat = if q.starts_with('.') {
+            format!("*{q}")
+        } else {
+            q.clone()
+        };
         return glob_match(&pat, &e.name.to_lowercase());
     }
     e.name.to_lowercase().contains(&q)
@@ -329,15 +373,159 @@ fn mtime_of(md: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// 文件所有者：Unix 取 pw_name（失败退回 uid），Windows 从安全描述符反查账户名。
+#[cfg(unix)]
+pub fn owner_of(_path: &Path, md: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let uid = md.uid();
+    if let Some(name) = OWNER_CACHE.lock().unwrap().get(&uid).cloned() {
+        return name;
+    }
+    let name = unsafe {
+        let pw = libc::getpwuid(uid);
+        if !pw.is_null() {
+            let name = std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy();
+            if !name.is_empty() {
+                name.into_owned()
+            } else {
+                uid.to_string()
+            }
+        } else {
+            uid.to_string()
+        }
+    };
+    OWNER_CACHE.lock().unwrap().insert(uid, name.clone());
+    name
+}
+
+#[cfg(windows)]
+pub fn owner_of(path: &Path, _md: &std::fs::Metadata) -> String {
+    use windows_sys::Win32::Security::{
+        GetFileSecurityW, GetSecurityDescriptorOwner, LookupAccountSidW, OWNER_SECURITY_INFORMATION,
+    };
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut len = 0u32;
+        if GetFileSecurityW(
+            wide.as_ptr(),
+            OWNER_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+        ) != 0
+            || len == 0
+        {
+            return String::new();
+        }
+        let mut buf = vec![0u8; len as usize];
+        if GetFileSecurityW(
+            wide.as_ptr(),
+            OWNER_SECURITY_INFORMATION,
+            buf.as_mut_ptr().cast(),
+            len,
+            &mut len,
+        ) == 0
+        {
+            return String::new();
+        }
+        let mut sid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+        let mut defaulted = 0;
+        if GetSecurityDescriptorOwner(buf.as_mut_ptr().cast(), &mut sid, &mut defaulted) == 0
+            || sid.is_null()
+        {
+            return String::new();
+        }
+        let mut name_len = 0u32;
+        let mut domain_len = 0u32;
+        let mut usage = 0i32;
+        LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            std::ptr::null_mut(),
+            &mut name_len,
+            std::ptr::null_mut(),
+            &mut domain_len,
+            &mut usage,
+        );
+        if name_len == 0 {
+            return String::new();
+        }
+        let mut name = vec![0u16; name_len as usize];
+        let mut domain = vec![0u16; domain_len as usize];
+        let ok = LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut usage,
+        );
+        if ok == 0 {
+            return String::new();
+        }
+        let text = String::from_utf16_lossy(&name[..name_len as usize]);
+        let domain_text = String::from_utf16_lossy(&domain[..domain_len as usize]);
+        if domain_text.is_empty() || text.eq_ignore_ascii_case(&domain_text) {
+            text
+        } else {
+            format!("{domain_text}\\{text}")
+        }
+    }
+}
+
+/// 权限摘要：Unix 输出 `drwxr-xr-x` 这样的十位 mode；Windows 只有粗粒度的只读位。
+#[cfg(unix)]
+pub fn permissions_of(md: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let mode = md.mode();
+    let mut out = String::with_capacity(10);
+    out.push(if md.is_dir() {
+        'd'
+    } else if md.file_type().is_symlink() {
+        'l'
+    } else {
+        '-'
+    });
+    for (bit, ch) in [
+        (0o400u32, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ] {
+        out.push(if mode & bit != 0 { ch } else { '-' });
+    }
+    out
+}
+
+#[cfg(windows)]
+pub fn permissions_of(md: &std::fs::Metadata) -> String {
+    if md.permissions().readonly() {
+        "只读".into()
+    } else {
+        "可写".into()
+    }
+}
+
 /// 从 `std::fs::DirEntry` 构造条目（`fill_metadata` 走一次 metadata 系统调用）。
 pub fn entry_from(de: &std::fs::DirEntry) -> FsEntry {
     let path = de.path();
-    let name = de
-        .file_name()
-        .to_string_lossy()
-        .into_owned();
+    let name = de.file_name().to_string_lossy().into_owned();
     let md = de.metadata();
-    let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(path.is_dir());
+    // DirEntry::metadata() 在 Unix 上不跟随符号链接：/bin、/lib 这类「指向目录的链接」
+    // 会被当成文件；侧栏 child_dirs 用 path.is_dir() 跟随链接，两边就对不上了。
+    // 目录判定和文件属性都取链接目标，只有 is_link 仍看链接本身。
+    let follow = std::fs::metadata(&path).ok();
+    let is_dir = follow.as_ref().map(|m| m.is_dir()).unwrap_or(false);
     let ext = if is_dir {
         String::new()
     } else {
@@ -345,8 +533,9 @@ pub fn entry_from(de: &std::fs::DirEntry) -> FsEntry {
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default()
     };
-    let (size, mtime_ms) = match md.as_ref() {
-        Ok(m) => {
+    let info = follow.as_ref().or_else(|| md.as_ref().ok());
+    let (size, mtime_ms) = match info {
+        Some(m) => {
             let t = m
                 .modified()
                 .ok()
@@ -355,10 +544,20 @@ pub fn entry_from(de: &std::fs::DirEntry) -> FsEntry {
                 .unwrap_or(0);
             (if m.is_file() { m.len() } else { 0 }, t)
         }
-        Err(_) => (0, 0),
+        None => (0, 0),
     };
-    let is_link = md.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+    let is_link = md
+        .as_ref()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
     let hidden = is_hidden(&path, &name);
+    let created_ms = info
+        .and_then(|m| m.created().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let owner = info.map(|m| owner_of(&path, m)).unwrap_or_default();
+    let permissions = info.map(permissions_of).unwrap_or_default();
     FsEntry {
         name,
         path,
@@ -367,6 +566,9 @@ pub fn entry_from(de: &std::fs::DirEntry) -> FsEntry {
         hidden,
         size,
         mtime_ms,
+        created_ms,
+        owner,
+        permissions,
         ext,
         virtual_item: false,
         virtual_type: None,

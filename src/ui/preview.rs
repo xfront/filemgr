@@ -3,56 +3,46 @@
 //! 内容取自 `state::preview_meta()`：图标/图片/文本首段都在焦点变化时一次性算好，
 //! 组合期只读缓存，绝不在绘制里做 IO。
 
-use std::cell::RefCell;
 use std::path::PathBuf;
 
 use compose::layout::{
     Alignment, Arrangement, Box, Canvas, Clickable, Column, CrossAxisAlignment, DrawBuilder,
     Modifier, Policy, Row, Spacer, add_node, viewport_size, with_content_scope,
 };
-use compose::material::{IconName, theme_colors};
+use compose::material::{IconName, glass_spec, theme_colors};
 use compose::prelude::Color;
-use compose::runtime::{mutableStateOf, with_rt_pub, MutableState};
-use compose::ui::window::{Overlay, RememberOverlayKey};
-use compose_material::widgets::{Image, ImageSource, Text};
+use compose::ui::window::Overlay;
+use compose::material::widgets::{GlassOrBg, Image, ImageSource, Text};
 
+use super::{ctl, icons, theme};
 use crate::fs::entry::Glyph;
 use crate::fs::format;
+use crate::mvi::{Intent, dispatch};
 use crate::state::{self, PreviewMeta};
-use super::{ctl, icons, theme};
 
-thread_local! {
-    static QL_OPEN: RefCell<Option<MutableState<bool>>> = const { RefCell::new(None) };
-    static QL_KEY: RefCell<Option<u64>> = const { RefCell::new(None) };
-}
-
-fn ql_open_st() -> MutableState<bool> {
-    QL_OPEN.with(|s| {
-        let mut s = s.borrow_mut();
-        let st = *s.get_or_insert_with(|| mutableStateOf(false));
-        st
-    })
-}
-
-fn ql_key() -> u64 {
-    QL_KEY.with(|k| {
-        let mut k = k.borrow_mut();
-        *k.get_or_insert_with(RememberOverlayKey)
-    })
-}
+// 固定 Overlay key：显隐完全由 model 的 quick_look 决定。
+// 注意不能和 dialogs 的 K_PROGRESS 撞号，否则关闭预览会把进度对话框一起注销。
+const QL_KEY: u64 = 0x464D_0004;
 
 // ══════════════════════════════ 预览面板 ══════════════════════════════
 
 pub fn pane() {
     let colors = theme_colors();
     let id = add_node(
-        Policy::Column { arrangement: Arrangement::Start, cross: CrossAxisAlignment::Stretch },
-        Modifier::new()
-            .width(theme::PREVIEW_W)
-            .fill_max_height()
-            .background(colors.surface_container_low, 0.0)
-            .padding_ltrb(14.0, 12.0, 14.0, 12.0)
-            .VerticalScroll(),
+        Policy::Column {
+            arrangement: Arrangement::Start,
+            cross: CrossAxisAlignment::Stretch,
+        },
+        GlassOrBg(
+            Modifier::new()
+                .width(theme::PREVIEW_W)
+                .fill_max_height()
+                .padding_ltrb(14.0, 12.0, 14.0, 12.0),
+            glass_spec(),
+            colors.surface_container_low,
+            0.0,
+        )
+        .VerticalScroll(),
     );
     with_content_scope(id, move || match state::preview_meta() {
         None => {
@@ -92,7 +82,11 @@ fn preview_of(m: &PreviewMeta) {
                     ImageSource::File(p.clone()),
                 ),
                 None => {
-                    icons::entry_icon(glyph, 68.0, Modifier::new().padding_ltrb(0.0, 26.0, 0.0, 26.0));
+                    icons::entry_icon(
+                        glyph,
+                        68.0,
+                        Modifier::new().padding_ltrb(0.0, 26.0, 0.0, 26.0),
+                    );
                 }
             }
             Text(
@@ -118,7 +112,9 @@ fn preview_of(m: &PreviewMeta) {
                 None => {
                     let label = path_label.clone();
                     Row(
-                        Modifier::new().fill_max_width().padding_ltrb(0.0, 4.0, 0.0, 0.0),
+                        Modifier::new()
+                            .fill_max_width()
+                            .padding_ltrb(0.0, 4.0, 0.0, 0.0),
                         Arrangement::Start,
                         CrossAxisAlignment::Center,
                         move || {
@@ -148,48 +144,47 @@ fn text_block(text: &str, w: f32, lines: usize) {
             .fill_max_width()
             .height((lines.min(400) as f32) * theme::line_height(&st)),
     );
-    with_rt_pub(move |rt| {
-        rt.nodes[id.index()].draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, _w, _h| {
-            let lh = theme::line_height(&st);
-            let mut drawn = 0usize;
-            for line in body.lines() {
-                if drawn >= lines {
-                    b.draw_text(x, y + drawn as f32 * lh, "…", &st, w);
-                    break;
-                }
-                let shown = theme::ellipsize(line, &st, w);
-                b.draw_text(x, y + drawn as f32 * lh, &shown, &st, w);
-                drawn += 1;
+    id.borrow_mut().draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, _w, _h| {
+        let lh = theme::line_height(&st);
+        let mut drawn = 0usize;
+        for line in body.lines() {
+            if drawn >= lines {
+                b.draw_text(x, y + drawn as f32 * lh, "…", &st, w);
+                break;
             }
-        }));
-    });
+            let shown = theme::ellipsize(line, &st, w);
+            b.draw_text(x, y + drawn as f32 * lh, &shown, &st, w);
+            drawn += 1;
+        }
+    }));
 }
 
 // ══════════════════════════════ 快速查看 ══════════════════════════════
 
 pub fn quick_look_layer() {
     let path = state::quick_look_path();
-    let st = ql_open_st();
-    st.set(path.is_some());
-    let open = st.get();
-    let k = ql_key();
+    let open = path.is_some();
     let shown = path.clone();
-    Overlay(k, open, move || {
-        let close_st = ql_open_st();
+    Overlay(QL_KEY, open, move || {
         let shown = shown.clone();
         Clickable(
             Modifier::new().fill_max_size().no_indication(),
             move || {
-                close_st.set(false);
                 if state::quick_look_path().is_some() {
-                    state::toggle_quick_look();
+                    dispatch(Intent::QuickLook);
                 }
             },
             move || {
                 let colors = theme_colors();
                 let dark = colors.is_dark();
                 Canvas(Modifier::new().fill_max_size(), move |b, x, y, w, h| {
-                    b.fill_rect(x, y, w, h, Color::rgba(0.0, 0.0, 0.0, if dark { 0.72 } else { 0.55 }));
+                    b.fill_rect(
+                        x,
+                        y,
+                        w,
+                        h,
+                        Color::rgba(0.0, 0.0, 0.0, if dark { 0.42 } else { 0.26 }),
+                    );
                 });
                 let Some(p) = shown.clone() else { return };
                 quick_look_card(p);
@@ -209,7 +204,11 @@ fn quick_look_card(path: PathBuf) {
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    let glyph = if is_dir { Glyph::Folder } else { crate::fs::entry::glyph_of(&ext, false) };
+    let glyph = if is_dir {
+        Glyph::Folder
+    } else {
+        crate::fs::entry::glyph_of(&ext, false)
+    };
     let picture = !is_dir && glyph == Glyph::Picture;
     let text = if !is_dir && !picture && glyph != Glyph::Unknown {
         Some(snippet(&path))
@@ -219,15 +218,22 @@ fn quick_look_card(path: PathBuf) {
     let image = picture.then(|| path.clone());
     let meta = format!(
         "{} · {}",
-        if is_dir { "文件夹".to_string() } else { crate::fs::entry::type_name_of(&ext) },
+        if is_dir {
+            "文件夹".to_string()
+        } else {
+            crate::fs::entry::type_name_of(&ext)
+        },
         size_text(&path, is_dir)
     );
     Box(
-        Modifier::new()
-            .align(Alignment::Center)
-            .size(w, h)
-            .background(colors.Surface, theme::R_CARD)
-            .shadow(28.0, theme::R_CARD, Color::rgba(0.0, 0.0, 0.0, 0.45)),
+        GlassOrBg(
+            Modifier::new().align(Alignment::Center).size(w, h),
+            glass_spec(),
+            colors.surface,
+            theme::R_CARD,
+        )
+        .shadow(10.0, theme::R_CARD, Color::rgba(0.0, 0.0, 0.0, 0.16))
+        .border(1.0, colors.outline_variant, theme::R_CARD),
         Alignment::TopStart,
         move || {
             let name = name.clone();
@@ -246,7 +252,10 @@ fn quick_look_card(path: PathBuf) {
                     let text = text.clone();
                     let path_label = path_label.clone();
                     Row(
-                        Modifier::new().fill_max_width().height(40.0).padding_ltrb(14.0, 0.0, 8.0, 0.0),
+                        Modifier::new()
+                            .fill_max_width()
+                            .height(40.0)
+                            .padding_ltrb(14.0, 0.0, 8.0, 0.0),
                         Arrangement::Start,
                         CrossAxisAlignment::Center,
                         move || {
@@ -256,7 +265,9 @@ fn quick_look_card(path: PathBuf) {
                                 theme::body_bold(colors.on_surface),
                                 w - 130.0,
                                 0,
-                                Modifier::new().height(40.0).padding_ltrb(8.0, 0.0, 0.0, 0.0),
+                                Modifier::new()
+                                    .height(40.0)
+                                    .padding_ltrb(8.0, 0.0, 0.0, 0.0),
                             );
                             ctl::clip_text(
                                 &meta,
@@ -267,7 +278,7 @@ fn quick_look_card(path: PathBuf) {
                             );
                             Spacer(Modifier::new().weight(1.0, false));
                             ctl::icon_button(IconName::Close, 28.0, true, || {
-                                state::toggle_quick_look()
+                                dispatch(Intent::QuickLook)
                             });
                         },
                     );
@@ -280,10 +291,15 @@ fn quick_look_card(path: PathBuf) {
                     );
                     if let Some(p) = image.clone() {
                         Box(
-                            Modifier::new().weight(1.0, true).padding_ltrb(24.0, 24.0, 24.0, 24.0),
+                            Modifier::new()
+                                .weight(1.0, true)
+                                .padding_ltrb(24.0, 24.0, 24.0, 24.0),
                             Alignment::Center,
                             move || {
-                                Image(Modifier::new().fill_max_size(), ImageSource::File(p.clone()));
+                                Image(
+                                    Modifier::new().fill_max_size(),
+                                    ImageSource::File(p.clone()),
+                                );
                             },
                         );
                     } else if let Some(t) = text.clone() {
@@ -293,21 +309,18 @@ fn quick_look_card(path: PathBuf) {
                                 .weight(1.0, true)
                                 .padding_ltrb(24.0, 18.0, 24.0, 18.0),
                         );
-                        with_rt_pub(move |rt| {
-                            rt.nodes[id.index()].draw = Some(Box::new(
-                                move |b: &mut DrawBuilder, x, y, cw, ch| {
-                                    let st = theme::mono(colors.on_surface);
-                                    let lh = theme::line_height(&st);
-                                    for (i, line) in t.lines().enumerate() {
-                                        let ly = y + i as f32 * lh;
-                                        if ly > y + ch {
-                                            break;
-                                        }
-                                        b.draw_text(x, ly, line, &st, cw);
+                        id.borrow_mut().draw =
+                            Some(Box::new(move |b: &mut DrawBuilder, x, y, cw, ch| {
+                                let st = theme::mono(colors.on_surface);
+                                let lh = theme::line_height(&st);
+                                for (i, line) in t.lines().enumerate() {
+                                    let ly = y + i as f32 * lh;
+                                    if ly > y + ch {
+                                        break;
                                     }
-                                },
-                            ));
-                        });
+                                    b.draw_text(x, ly, line, &st, cw);
+                                }
+                            }));
                     } else {
                         Column(
                             Modifier::new().weight(1.0, true),
