@@ -500,10 +500,11 @@ dependencies = [
 name = "filemgr"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rustmp",
  "rustmp-material",
  "valo",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -614,7 +615,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
  "rustix 1.1.6",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -752,12 +753,23 @@ dependencies = [
  "byteorder-lite",
  "color_quant",
  "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "tiff",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -784,7 +796,7 @@ dependencies = [
  "simd_cesu8",
  "thiserror 2.0.21",
  "walkdir",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -879,7 +891,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -1442,7 +1454,7 @@ dependencies = [
  "libc",
  "redox_syscall 0.5.18",
  "smallvec",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -1515,12 +1527,6 @@ dependencies = [
  "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "pollster"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "pollster"
@@ -1689,33 +1695,6 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "rfd"
-version = "0.17.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
-dependencies = [
- "block2 0.6.2",
- "dispatch2",
- "js-sys",
- "libc",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
- "percent-encoding",
- "pollster 0.4.0",
- "raw-window-handle",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "web-sys",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rfd"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4b9d4857b10297ffb0f64cae711e983a7aeaee561848d56d429d3858bd8ed93"
@@ -1731,7 +1710,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-uniform-type-identifiers 0.3.2",
  "percent-encoding",
- "pollster 1.0.3",
+ "pollster",
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -1791,16 +1770,18 @@ dependencies = [
 
 [[package]]
 name = "rustmp"
-version = "0.1.0"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca12f40579c6824369277e77ba06946f7664052499cca7a821cb86b382c2d3a8"
 dependencies = [
  "android-activity",
  "arboard",
  "console_error_panic_hook",
  "log",
  "ndk",
- "pollster 1.0.3",
+ "pollster",
  "raw-window-handle",
- "rfd 0.18.0",
+ "rfd",
  "valo",
  "wasm-bindgen",
  "web-sys",
@@ -1811,10 +1792,11 @@ dependencies = [
 
 [[package]]
 name = "rustmp-material"
-version = "0.1.0"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71d7481bdcf1b1a3a6cc4071253c94be56f5d4965d979eb874ef9dc38bb30037"
 dependencies = [
  "image",
- "rfd 0.17.2",
  "rustmp",
 ]
 
@@ -2238,9 +2220,9 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "valo"
-version = "0.26.1"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52d7fba6f79c583c42b09f5d87a6d05cf24767064dfbc5a7356a661606506c82"
+checksum = "0f8ece771f22d2abdde59e8f299e056c6f34cbc4931cf93bca96379664698c36"
 dependencies = [
  "futures-channel",
  "objc2 0.6.5",
@@ -2256,9 +2238,9 @@ dependencies = [
 
 [[package]]
 name = "valo-dl"
-version = "0.26.1"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8957f61a223d5af81a7e1ff51a57402f6b0682b74d6bb9c5c895c3b70c8211f4"
+checksum = "be891fbd446d9478a3f430c181ca274b45e59fba02c4430a13d460de1ae51dc0"
 dependencies = [
  "naga",
  "valo-geometry",
@@ -2268,9 +2250,9 @@ dependencies = [
 
 [[package]]
 name = "valo-geometry"
-version = "0.26.1"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9d9d92eec6ad9eacc03f6b63afe6ea67676aed028e8fa7117d3064cee27d5dc"
+checksum = "aba63a0c101924b103937bcfac8abf22bbfa2343aa84f7f23dcfe39d057dea93"
 dependencies = [
  "glam",
  "valo-pathops",
@@ -2278,9 +2260,9 @@ dependencies = [
 
 [[package]]
 name = "valo-paragraph"
-version = "0.26.1"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d31af957f163837d171bca0850d6801e5a2fdc8b5dcd7ce7a5dba903e0c21f1"
+checksum = "6de8fc5d149bad06d3db5e089a7c34943a505654f50fb33f365ada9d95ae1026"
 dependencies = [
  "unicode-bidi",
  "unicode-linebreak",
@@ -2292,15 +2274,15 @@ dependencies = [
 
 [[package]]
 name = "valo-pathops"
-version = "0.26.1"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "799c95ae8deb0d887dfb210321ef40247aecd06bd6c7905f95e4d8ba30ddb182"
+checksum = "b6c6851f102493f920c73cba96699a441d925418e3d3895663aa52d809c559f6"
 
 [[package]]
 name = "valo-renderer"
-version = "0.26.1"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4fc736a0310f9bea478cf34e3a8adf6c5ba192b7bd5485bf476ed4846c2f512"
+checksum = "de3ad545c3a702e7db76eae94b97c0f79638e150cfc9e3bf10332b99770cf9cb"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -2316,9 +2298,9 @@ dependencies = [
 
 [[package]]
 name = "valo-text"
-version = "0.26.1"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af22d7bef320cd5a4a9d9613aeae29a89fe0d60dd2e408307d4cacee15ab09a"
+checksum = "2574f69fc39f02996f97aef0e45db81dec3f762982a4697831e83cde67b515d8"
 dependencies = [
  "harfrust",
  "skrifa 0.42.1",
@@ -2754,7 +2736,7 @@ checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
  "windows-implement",
  "windows-interface",
- "windows-link",
+ "windows-link 0.2.1",
  "windows-result",
  "windows-strings",
 ]
@@ -2766,7 +2748,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
  "windows-core",
- "windows-link",
+ "windows-link 0.2.1",
  "windows-threading",
 ]
 
@@ -2799,13 +2781,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-numerics"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
  "windows-core",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2814,7 +2802,7 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2823,7 +2811,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2850,7 +2838,16 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -2875,7 +2872,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

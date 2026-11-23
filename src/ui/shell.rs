@@ -6,31 +6,50 @@
 use std::path::PathBuf;
 
 use compose::layout::{
-    Alignment, Arrangement, Box, Column, CrossAxisAlignment, DrawBuilder, Modifier, NodeId, Policy,
-    Row, Spacer, add_node, viewport_size, with_content_scope,
+    Alignment, Arrangement, Box, Column, CrossAxisAlignment, DrawBuilder, Modifier, NodeRef,
+    Policy, Row, Spacer, add_node, dispatch_click_at, last_click_local, viewport_size,
+    with_content_scope,
 };
-use compose::material::{IconName, icon, theme_colors};
+use compose::material::{IconName, glass_spec, icon, liquid_glass_enabled, theme_colors};
 use compose::prelude::Color;
-use compose::runtime::{mutableStateOf, remember, with_rt_pub};
-use compose_material::widgets::{BareTextField, LazyRow, set_on_submit};
+use compose::render::{current_window, on_maximized_changed, start_window_drag};
+use compose::runtime::{mutableStateOf, remember};
+use compose_material::widgets::{
+    BareTextField, GlassOrBg, InputSelectAll, TabCallbacks, TabItem, TabMoreMode, TabPage,
+    TabPageHost, TabStrip, TabStripOptions, set_on_submit,
+};
+use std::rc::Rc;
 
+use super::{ctl, dialogs, icons, list, menu, preview, theme};
 use crate::fs::entry::Glyph;
 use crate::fs::places::{self, KnownFolder};
+use crate::i18n::t;
+use crate::mvi::{Intent, dispatch};
 use crate::state;
-use super::{ctl, dialogs, icons, list, menu, preview, theme};
 
 thread_local! {
-    /// 本轮重组里可见标签页的节点，按 index 记录，供拖拽排序做命中测试。
-    static TAB_NODES: std::cell::RefCell<Vec<(usize, NodeId)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// 本轮重组里所有标签页的节点（与 `TabStrip` 共用同一 Rc），供拖拽排序做命中测试。
+    static TAB_NODES: std::cell::RefCell<Option<Rc<std::cell::RefCell<Vec<NodeRef>>>>> = const { std::cell::RefCell::new(None) };
     /// 拖拽中的标签页：`(当前下标, 起点 x, 上次换位时刻)`。
     static TAB_DRAG: std::cell::Cell<Option<(usize, f32, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    /// 标题行里的可点击节点（导航键 / 新建 / 折叠菜单 / 窗口按钮）：按在它们身上不能顺手把窗口拖走。
+    static STRIP_HOT: std::cell::RefCell<Option<Rc<std::cell::RefCell<Vec<NodeRef>>>>> = const { std::cell::RefCell::new(None) };
+    /// 地址输入框的外框节点：点击落在它之外视为地址栏失焦。
+    static ADDRESS_BOX: std::cell::RefCell<Option<NodeRef>> = const { std::cell::RefCell::new(None) };
+    /// 标题行空白处按下的起点 `(x, y)`：连着移动就是拖窗口。
+    static BG_PRESS: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+    /// 上一次在标题行空白处松手的时刻：两次间隔够短就是「双击切最大化」。
+    static BG_TAP: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// 标签页拖拽排序的原始鼠标入口，由 `input` 层在框选之前转发。
+/// 标题行的原始鼠标入口，由 `input` 层在框选之前转发。
 ///
 /// 引擎的点击模型不区分「按下后拖动」，所以只能在 raw 层做：按下记住起点，
 /// 横向移动超过阈值才进入拖拽，每越过相邻标签页就换一次位。阈值取 10px，
 /// 大于引擎的 `TAP_SLOP`（8px），拖完不会再补一次「选中」点击。
+///
+/// 无边框之后这里还兼管窗口本身：按在标签页和按钮之外的空白处，拖一下移动窗口、
+/// 双击切换最大化。
 pub fn tab_mouse(ev: &compose::raw_input::RawEvent, win_w: f32) -> bool {
     use compose::raw_input::RawEvent;
     use std::time::Instant;
@@ -40,6 +59,7 @@ pub fn tab_mouse(ev: &compose::raw_input::RawEvent, win_w: f32) -> bool {
         RawEvent::Press { x, y, button } => {
             // 起点落在哪个标签页上（右端 26px 是关闭按钮，不参与拖拽）。
             TAB_DRAG.set(None);
+            BG_PRESS.set(None);
             if *button != 0 {
                 return false;
             }
@@ -47,18 +67,49 @@ pub fn tab_mouse(ev: &compose::raw_input::RawEvent, win_w: f32) -> bool {
             if ly > theme::TAB_STRIP_H {
                 return false;
             }
-            for (i, id) in TAB_NODES.with(|t| t.borrow().clone()) {
+            let nodes = tab_nodes();
+            for (i, id) in nodes.borrow().iter().cloned().enumerate() {
                 let (ax, ay, aw, _ah) = compose::layout::node_abs_rect(id);
                 if lx >= ax && lx <= ax + aw - 26.0 && ly >= ay {
                     TAB_DRAG.set(Some((i, lx, Instant::now())));
-                    break;
+                    return false;
                 }
             }
+            if on_hot(lx, ly) {
+                return false;
+            }
+            if BG_TAP.with(|t| t.get().is_some_and(|s| s.elapsed().as_millis() < 400)) {
+                BG_TAP.set(None);
+                dispatch(Intent::ToggleMaximize);
+                return false;
+            }
+            // Wayland 只认「按下那一刻」发起的移动请求（winit 的 drag_window 在 Wayland 上
+            // 必须来自按键事件），等超过阈值再喊已经来不及，所以那边一按就交给合成器。
+            if drag_on_press() {
+                if let Some(win) = current_window() {
+                    start_window_drag(win);
+                }
+                return false;
+            }
+            BG_PRESS.set(Some((lx, ly)));
             false
         }
         RawEvent::Move { x, y } => {
-            let Some((idx, start, last_swap)) = TAB_DRAG.get() else { return false };
             let (lx, ly) = (*x / scale, *y / scale);
+            // 空白处拖拽：超过几个像素才交给 OS 移动窗口，否则普通点击会被当成拖动。
+            if BG_PRESS.with(|p| {
+                p.get()
+                    .is_some_and(|(sx, sy)| (lx - sx).abs() + (ly - sy).abs() > 6.0)
+            }) {
+                BG_PRESS.set(None);
+                if let Some(win) = current_window() {
+                    start_window_drag(win);
+                }
+                return false;
+            }
+            let Some((idx, start, last_swap)) = TAB_DRAG.get() else {
+                return false;
+            };
             if ly > theme::TAB_STRIP_H || (lx - start).abs() < 10.0 {
                 return false;
             }
@@ -66,8 +117,7 @@ pub fn tab_mouse(ev: &compose::raw_input::RawEvent, win_w: f32) -> bool {
             if last_swap.elapsed().as_millis() < 120 {
                 return true;
             }
-            let Some(id) = TAB_NODES.with(|t| t.borrow().iter().find(|(i, _)| *i == idx).map(|(_, n)| *n))
-            else {
+            let Some(id) = tab_nodes().borrow().get(idx).cloned() else {
                 TAB_DRAG.set(None);
                 return false;
             };
@@ -75,16 +125,25 @@ pub fn tab_mouse(ev: &compose::raw_input::RawEvent, win_w: f32) -> bool {
             // 只和紧邻的标签页交换：跨多页的判定在旧矩形下容易抖。
             let n = state::tab_count();
             if lx < ax && idx > 0 {
-                state::move_tab(idx, idx - 1);
+                dispatch(Intent::MoveTab {
+                    from: idx,
+                    to: idx - 1,
+                });
                 TAB_DRAG.set(Some((idx - 1, start, Instant::now())));
             } else if lx > ax + aw && idx + 1 < n {
-                state::move_tab(idx, idx + 1);
+                dispatch(Intent::MoveTab {
+                    from: idx,
+                    to: idx + 1,
+                });
                 TAB_DRAG.set(Some((idx + 1, start, Instant::now())));
             }
             true
         }
         RawEvent::Release { .. } => {
             // 松手一定要放行：引擎靠它收尾按压状态，吞掉会让后续点击失灵。
+            if BG_PRESS.take().is_some() {
+                BG_TAP.set(Some(Instant::now()));
+            }
             TAB_DRAG.set(None);
             false
         }
@@ -92,19 +151,55 @@ pub fn tab_mouse(ev: &compose::raw_input::RawEvent, win_w: f32) -> bool {
     }
 }
 
+/// 标题行空白处的拖拽是否要「按下即交给系统」：Wayland 的 move 请求只能在按键事件里发起。
+fn drag_on_press() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WAYLAND_DISPLAY").is_some())
+}
+
+/// 落点是否命中标题行里的按钮：按钮自己处理点击，不能同时把窗口拖走。
+fn on_hot(x: f32, y: f32) -> bool {
+    let nodes = hot_nodes();
+    nodes.borrow().iter().any(|id| {
+        let (ax, ay, aw, ah) = compose::layout::node_abs_rect(id.clone());
+        x >= ax && x <= ax + aw && y >= ay && y <= ay + ah
+    })
+}
+
 /// 外壳根节点：五段条带 + 主体，浮层（菜单/对话框/Quick Look）挂在同一作用域。
 pub fn shell() {
     let colors = theme_colors();
+    // 无边框窗口的收尾：圆角交给 DWM，最大化状态要回流给自绘的「最大化/还原」按钮。
+    remember(|| {
+        dispatch(Intent::ShellReady);
+        if let Some(win) = current_window() {
+            on_maximized_changed(win, |m| dispatch(Intent::WindowMaximized(m)));
+        }
+    });
     let id = add_node(
-        Policy::Column { arrangement: Arrangement::Start, cross: CrossAxisAlignment::Stretch },
-        Modifier::new().fill_max_size().background(colors.Surface, 0.0),
+        Policy::Column {
+            arrangement: Arrangement::Start,
+            cross: CrossAxisAlignment::Stretch,
+        },
+        GlassOrBg(
+            Modifier::new().fill_max_size(),
+            glass_spec(),
+            colors.Surface,
+            0.0,
+        ),
     );
+    state::note_shell_root(id.clone());
     with_content_scope(id, move || {
         tab_strip();
-        toolbar();
-        address_bar();
-        body();
-        status_bar();
+        let pages = (0..state::tab_count())
+            .filter_map(state::tab_id)
+            .map(|id| TabPage::new(id, move || state::with_tab_ctx(id, || tab_panel())))
+            .collect::<Vec<_>>();
+        TabPageHost(
+            &pages,
+            state::active_tab_id(),
+            Modifier::new().fill_max_width().weight(1.0, true),
+        );
         menu::menu_layer();
         dialogs::dialog_layer();
         preview::quick_look_layer();
@@ -113,140 +208,265 @@ pub fn shell() {
 
 // ══════════════════════════════ 标签栏 ══════════════════════════════
 
+/// 一个标签页里的整套内容（对应截图红框区域）。
+fn tab_panel() {
+    // 订阅全局 revision：模型一变，这个常驻面板重算自己的标签页快照。
+    let _ = state::revision_state().get();
+    toolbar();
+    address_bar();
+    body();
+    status_bar();
+}
+
 fn tab_strip() {
     let colors = theme_colors();
     let dark = colors.is_dark();
     let count = state::tab_count();
     let active = state::active_index();
-    Row(
-        Modifier::new()
-            .fill_max_width()
-            .height(theme::TAB_STRIP_H)
-            .background(theme::strip(dark), 0.0)
-            .padding_ltrb(8.0, 0.0, 8.0, 0.0),
-        Arrangement::Start,
-        CrossAxisAlignment::Center,
-        move || {
-            ctl::icon_button(IconName::ChevronLeft, 30.0, state::can_back(), || state::back());
-            ctl::icon_button(IconName::ChevronRight, 30.0, state::can_forward(), || state::forward());
-            ctl::icon_button(IconName::ChevronUp, 30.0, state::can_up(), || state::up());
-            Spacer(Modifier::new().width(6.0));
-            tab_row(count, active);
-            ctl::icon_button(IconName::Add, 28.0, count < 16, || state::new_tab(None));
-            let more = ctl::icon_button(IconName::ChevronDown, 24.0, true, move || {});
-            let anchor = more;
-            with_rt_pub(move |rt| {
-                rt.nodes[anchor.index()].on_click = Some(Box::new(move || {
-                    let items = (0..state::tab_count())
-                        .map(|i| {
-                            let t = state::tab_title(i);
-                            menu::MItem::new(&t, menu::Act::ActivateTab(i))
-                                .check(i == state::active_index())
-                        })
-                        .collect::<Vec<_>>();
-                    menu::open_below(
-                        anchor,
-                        vec![
-                            items,
-                            vec![menu::MItem::new("新建标签页", menu::Act::GoTab).hint("Ctrl+T")],
-                        ],
-                    );
-                }));
-            });
-        },
-    );
-}
-
-fn tab_row(count: usize, active: usize) {
-    TAB_NODES.with(|t| t.borrow_mut().clear());
-    let dummy = remember(|| mutableStateOf(usize::MAX));
-    LazyRow(
-        Modifier::new().weight(1.0, false).height(theme::TAB_STRIP_H - 6.0),
-        count,
-        dummy,
-        theme::TAB_W,
-        move |i| tab_item(i, count, active),
-    );
-}
-
-fn tab_item(i: usize, count: usize, active_i: usize) {
-    let colors = theme_colors();
-    let dark = colors.is_dark();
-    let active = i == active_i;
-    let title = state::tab_title(i);
-    let glyph = state::tab_glyph(i);
-    let hovered = remember(|| mutableStateOf(false));
-    let bg = if active {
-        colors.Surface
-    } else if hovered.get() {
-        theme::hover(dark)
-    } else {
-        Color::TRANSPARENT
-    };
-    let id = add_node(
-        Policy::Row { arrangement: Arrangement::Start, cross: CrossAxisAlignment::Center },
-        Modifier::new()
-            .fill_max_height()
-            .background(bg, theme::R_TAB)
-            .padding_ltrb(9.0, 0.0, 5.0, 0.0),
-    );
-    TAB_NODES.with(|t| t.borrow_mut().push((i, id)));
-    with_rt_pub(move |rt| {
-        let n = &mut rt.nodes[id.index()];
-        n.on_click = Some(Box::new(move || state::activate_tab(i)));
-        n.hover_handler = Some(Box::new(move |e| hovered.set(e)));
-        n.on_middle_click = Some(Box::new(move || state::close_tab(i)));
-        n.on_secondary_click = Some(Box::new(move || {
+    hot_nodes().borrow_mut().clear();
+    let items = (0..count)
+        .map(|i| {
+            let glyph = state::tab_glyph(i);
+            TabItem::new(state::tab_title(i))
+                .leading(move || icons::entry_icon(glyph, 16.0, Modifier::new()))
+                .closable(true)
+        })
+        .collect::<Vec<_>>();
+    let callbacks = TabCallbacks {
+        on_select: Some(Rc::new(|i| dispatch(Intent::ActivateTab(i)))),
+        on_close: Some(Rc::new(|i| dispatch(Intent::CloseTab(i)))),
+        on_middle_click: Some(Rc::new(|i| dispatch(Intent::CloseTab(i)))),
+        on_secondary_click: Some(Rc::new(move |i| {
             let tab_path = state::tab_path(i).unwrap_or_default();
             menu::open_at_cursor(vec![
                 vec![
-                    menu::MItem::new("复制路径", menu::Act::CopyPath).at(Some(tab_path.clone())),
-                    menu::MItem::new("在文件资源管理器中打开", menu::Act::OpenExplorer)
+                    menu::MItem::new(&t("复制路径"), menu::Act::CopyPath)
+                        .at(Some(tab_path.clone())),
+                    menu::MItem::new(&t("在文件资源管理器中打开"), menu::Act::OpenExplorer)
                         .at(Some(tab_path.clone())),
                 ],
                 vec![
-                    menu::MItem::new("关闭标签页", menu::Act::CloseTab(i)).if_enabled(count > 1),
-                    menu::MItem::new("关闭其他标签页", menu::Act::CloseOthers(i)).if_enabled(count > 1),
+                    menu::MItem::new(&t("关闭标签页"), menu::Act::CloseTab(i))
+                        .if_enabled(count > 1),
+                    menu::MItem::new(&t("关闭其他标签页"), menu::Act::CloseOthers(i))
+                        .if_enabled(count > 1),
                 ],
             ]);
-        }));
-    });
-    with_content_scope(id, move || {
-        if active {
-            add_node(
-                Policy::Leaf,
-                Modifier::new().width(3.0).height(16.0).background(theme::accent(dark), 1.5),
-            );
-        }
-        icons::entry_icon(glyph, 16.0, Modifier::new());
-        ctl::clip_text(
-            &title,
-            theme::body(colors.on_surface),
-            theme::TAB_W - 74.0,
-            0,
-            Modifier::new().padding_ltrb(7.0, 0.0, 0.0, 0.0),
-        );
-        tab_close(i, active || hovered.get());
-    });
-}
-
-fn tab_close(i: usize, shown: bool) {
-    let colors = theme_colors();
-    let fg = colors.on_surface_variant;
-    ctl::pressable(
-        Modifier::new().size(20.0, 20.0),
-        4.0,
-        true,
-        move || state::close_tab(i),
-        move || {
-            if shown {
-                icon(IconName::Close, 11.0, fg, Modifier::new());
+        })),
+        on_new: Some(Rc::new(|| dispatch(Intent::NewTab(None)))),
+    };
+    let options = TabStripOptions {
+        callbacks,
+        tab_ids: Some(tab_nodes()),
+        hot_nodes: Some(hot_nodes()),
+        leading: Some(Rc::new(|| {
+            let back = ctl::icon_button(IconName::ChevronLeft, 30.0, state::can_back(), || {
+                dispatch(Intent::Back)
+            });
+            let fwd = ctl::icon_button(IconName::ChevronRight, 30.0, state::can_forward(), || {
+                dispatch(Intent::Forward)
+            });
+            let up = ctl::icon_button(IconName::ChevronUp, 30.0, state::can_up(), || {
+                dispatch(Intent::Up)
+            });
+            {
+                let node = back.clone();
+                back.borrow_mut().on_secondary_click = Some(Box::new(move || {
+                    let sections = history_menu(state::back_paths());
+                    if !sections.is_empty() {
+                        menu::open_below(node.clone(), sections);
+                    }
+                }));
             }
-        },
+            {
+                let node = fwd.clone();
+                fwd.borrow_mut().on_secondary_click = Some(Box::new(move || {
+                    let sections = history_menu(state::forward_paths());
+                    if !sections.is_empty() {
+                        menu::open_below(node.clone(), sections);
+                    }
+                }));
+            }
+            hot(&[back, fwd, up]);
+            Spacer(Modifier::new().width(6.0));
+        })),
+        trailing: Some(Rc::new(|| caption_buttons())),
+        more: TabMoreMode::Always,
+        more_icon: IconName::ChevronDown,
+        show_new: true,
+        tab_width: Some(theme::TAB_W),
+        height: Some(theme::TAB_STRIP_H),
+    };
+    TabStrip(
+        &items,
+        active,
+        GlassOrBg(
+            Modifier::new()
+                .fill_max_width()
+                .height(theme::TAB_STRIP_H)
+                .padding_ltrb(8.0, 0.0, 0.0, 0.0),
+            glass_spec(),
+            theme::strip(dark),
+            0.0,
+        ),
+        options,
     );
 }
 
+/// 组件与 raw 层共享的标签节点表。
+fn tab_nodes() -> Rc<std::cell::RefCell<Vec<NodeRef>>> {
+    TAB_NODES.with(|c| {
+        let mut c = c.borrow_mut();
+        c.get_or_insert_with(|| Rc::new(std::cell::RefCell::new(Vec::new())))
+            .clone()
+    })
+}
+
+/// 组件与外壳共享的「不可拖窗口」节点表。
+fn hot_nodes() -> Rc<std::cell::RefCell<Vec<NodeRef>>> {
+    STRIP_HOT.with(|c| {
+        let mut c = c.borrow_mut();
+        c.get_or_insert_with(|| Rc::new(std::cell::RefCell::new(Vec::new())))
+            .clone()
+    })
+}
+
+/// 把节点登记成「标题行里的可点击区」：按在这些节点上不应该顺带拖动窗口。
+fn hot(ids: &[NodeRef]) {
+    hot_nodes().borrow_mut().extend_from_slice(ids);
+}
+
+/// 自绘窗口按钮：最小化 / 最大化(还原) / 关闭，各 46×40，关闭键贴右上角。
+fn caption_buttons() {
+    // macOS 用系统标题栏（见 main.rs 的 window_config），红绿灯归系统画。
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let restore = state::window_maximized();
+    let min = caption_button(Cap::Min, restore);
+    let max = caption_button(Cap::Max, restore);
+    let close = caption_button(Cap::Close, restore);
+    hot(&[min, max, close]);
+}
+
+#[derive(Clone, Copy)]
+enum Cap {
+    Min,
+    Max,
+    Close,
+}
+
+fn caption_button(kind: Cap, restore: bool) -> NodeRef {
+    let colors = theme_colors();
+    let hovered = remember(|| mutableStateOf(false));
+    let close = matches!(kind, Cap::Close);
+    let is_h = hovered.get();
+    // 关闭键的悬停是 Win11 标志性的红底白叉，另外两个只有一层浅灰。
+    let bg = if is_h && close {
+        Color::hex(0xC42B1C)
+    } else if is_h {
+        theme::hover(colors.is_dark())
+    } else {
+        Color::TRANSPARENT
+    };
+    let fg = if is_h && close {
+        Color::WHITE
+    } else {
+        colors.on_surface
+    };
+    let id = add_node(
+        Policy::Box(Alignment::Center),
+        Modifier::new()
+            .size(theme::CAPTION_W, theme::TAB_STRIP_H)
+            .background(bg, 0.0),
+    );
+    {
+        let h = id.clone();
+        let mut n = h.borrow_mut();
+        n.hover_handler = Some(Box::new(move |e| hovered.set(e)));
+        n.draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, w, h| {
+            caption_glyph(b, x, y, w, h, fg, kind, restore);
+        }));
+        n.on_click = Some(Box::new(move || match kind {
+            Cap::Min => dispatch(Intent::MinimizeWindow),
+            Cap::Max => dispatch(Intent::ToggleMaximize),
+            Cap::Close => dispatch(Intent::CloseWindow),
+        }));
+    }
+    id
+}
+
+/// 窗口按钮的字形：引擎没有这三个图标，只能按 Win11 的 10×10 线框自己画。
+fn caption_glyph(
+    b: &mut DrawBuilder,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    c: Color,
+    kind: Cap,
+    restore: bool,
+) {
+    let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+    match kind {
+        Cap::Min => b.line(cx - 5.0, cy, cx + 5.0, cy, c, 1.0),
+        Cap::Close => {
+            b.line(cx - 5.0, cy - 5.0, cx + 5.0, cy + 5.0, c, 1.0);
+            b.line(cx + 5.0, cy - 5.0, cx - 5.0, cy + 5.0, c, 1.0);
+        }
+        Cap::Max => {
+            if restore {
+                // 还原：两个错开的方框，后面那个只露出右上两笔。
+                b.line(cx - 3.0, cy - 6.0, cx + 6.0, cy - 6.0, c, 1.0);
+                b.line(cx + 6.0, cy - 6.0, cx + 6.0, cy + 3.0, c, 1.0);
+                outline(b, cx - 6.0, cy - 3.0, 9.0, 9.0, c);
+            } else {
+                outline(b, cx - 5.0, cy - 5.0, 10.0, 10.0, c);
+            }
+        }
+    }
+}
+
+/// 1px 矩形线框（DrawBuilder 没有描边矩形图元）。
+fn outline(b: &mut DrawBuilder, x: f32, y: f32, w: f32, h: f32, c: Color) {
+    b.line(x, y, x + w, y, c, 1.0);
+    b.line(x + w, y, x + w, y + h, c, 1.0);
+    b.line(x + w, y + h, x, y + h, c, 1.0);
+    b.line(x, y + h, x, y, c, 1.0);
+}
+
 // ══════════════════════════════ 工具栏 ══════════════════════════════
+
+/// 工具栏主题下拉：配色、明暗、液态玻璃。
+fn theme_menu() -> Vec<Vec<menu::MItem>> {
+    use menu::{Act, MItem};
+    let cur = state::theme_id();
+    let dark = state::is_dark();
+    let glass = liquid_glass_enabled();
+    let themes = theme::THEMES
+        .iter()
+        .enumerate()
+        .map(|(i, t)| MItem::new(t.name, Act::Theme(i)).check(i == cur))
+        .collect();
+    vec![
+        themes,
+        vec![
+            MItem::new(&t("浅色"), Act::ToggleDark)
+                .check(!dark)
+                .if_enabled(dark),
+            MItem::new(&t("深色"), Act::ToggleDark)
+                .check(dark)
+                .if_enabled(!dark),
+        ],
+        vec![MItem::new(&t("液态玻璃"), Act::LiquidGlass(!glass)).check(glass)],
+        vec![
+            MItem::new(&t("简体中文"), Act::Language("zh_CN".into()))
+                .check(crate::i18n::current_lang() == "zh_CN"),
+            MItem::new(&t("English"), Act::Language("en_US".into()))
+                .check(crate::i18n::current_lang() == "en_US"),
+        ],
+    ]
+}
 
 fn toolbar() {
     let colors = theme_colors();
@@ -259,50 +479,67 @@ fn toolbar() {
     let (vw, _) = viewport_size();
     let labeled = vw >= 900.0;
     let extras = vw >= 1060.0;
-    let lab = move |s: &'static str| if labeled { s } else { "" };
+    let lab = move |s: &'static str| if labeled { t(s) } else { String::new() };
     Row(
-        Modifier::new()
-            .fill_max_width()
-            .height(theme::TOOLBAR_H)
-            .background(theme::strip(dark), 0.0)
-            .padding_ltrb(8.0, 0.0, 8.0, 0.0),
+        GlassOrBg(
+            Modifier::new()
+                .fill_max_width()
+                .height(theme::TOOLBAR_H)
+                .padding_ltrb(8.0, 0.0, 8.0, 0.0),
+            glass_spec(),
+            theme::strip(dark),
+            0.0,
+        ),
         Arrangement::Start,
         CrossAxisAlignment::Center,
         move || {
-            anchored_button("新建", IconName::Add, !virtual_dir, list::new_menu);
+            anchored_button(&t("新建"), IconName::Add, !virtual_dir, list::new_menu);
             ctl::vdiv(20.0);
-            ctl::tool_button(lab("剪切"), Some(IconName::Edit), has_sel, || state::copy_selection(true));
-            ctl::tool_button(lab("复制"), Some(IconName::Copy), has_sel, || state::copy_selection(false));
+            ctl::tool_button(&lab("剪切"), Some(IconName::Edit), has_sel, || {
+                dispatch(Intent::CopySelection { cut: true })
+            });
+            ctl::tool_button(&lab("复制"), Some(IconName::Copy), has_sel, || {
+                dispatch(Intent::CopySelection { cut: false })
+            });
             ctl::tool_button(
-                lab("粘贴"),
+                &lab("粘贴"),
                 Some(IconName::Save),
                 !virtual_dir && has_clip,
-                || state::paste(),
+                || dispatch(Intent::Paste),
             );
             if extras {
-                ctl::tool_button("重命名", None, state::selected_count() == 1, || state::rename_focused());
-                ctl::tool_button("共享", Some(IconName::Share), false, || {});
+                ctl::tool_button(&t("重命名"), None, state::selected_count() == 1, || {
+                    dispatch(Intent::RenameFocused)
+                });
+                ctl::tool_button(&t("共享"), Some(IconName::Share), false, || {});
             }
-            ctl::tool_button(lab("删除"), Some(IconName::Delete), has_sel, || state::delete_selection(false));
+            ctl::tool_button(&lab("删除"), Some(IconName::Delete), has_sel, || {
+                dispatch(Intent::Delete { permanent: false })
+            });
             Spacer(Modifier::new().weight(1.0, false));
-            anchored_button(lab("排序"), IconName::List, true, list::sort_menu);
-            anchored_button(lab("查看"), IconName::Grid, true, list::view_menu);
-            anchored_button(lab("筛选器"), IconName::Filter, true, list::filter_menu);
-            ctl::tool_button(lab("详细信息"), Some(IconName::Info), true, || state::toggle_preview());
+            anchored_button(&lab("排序"), IconName::List, true, list::sort_menu);
+            anchored_button(&lab("查看"), IconName::Grid, true, list::view_menu);
+            anchored_button(&lab("筛选器"), IconName::Filter, true, list::filter_menu);
+            ctl::tool_button(&lab("详细信息"), Some(IconName::Info), true, || {
+                dispatch(Intent::TogglePreview)
+            });
             ctl::vdiv(20.0);
-            ctl::icon_button(
-                if state::is_dark() { IconName::Sun } else { IconName::Moon },
-                30.0,
-                true,
-                || state::toggle_dark(),
-            );
+            let theme_btn = ctl::icon_button(IconName::Palette, 30.0, true, move || {});
+            let anchor = theme_btn;
+            {
+                let h = anchor.clone();
+                h.borrow_mut().on_click = Some(Box::new(move || {
+                    menu::open_below(anchor.clone(), theme_menu());
+                }));
+            }
             let overflow = ctl::icon_button(IconName::MoreVert, 30.0, true, move || {});
             let anchor = overflow;
-            with_rt_pub(move |rt| {
-                rt.nodes[anchor.index()].on_click = Some(Box::new(move || {
-                    menu::open_below(anchor, list::blank_menu());
+            {
+                let h = anchor.clone();
+                h.borrow_mut().on_click = Some(Box::new(move || {
+                    menu::open_below(anchor.clone(), list::blank_menu());
                 }));
-            });
+            }
         },
     );
 }
@@ -313,17 +550,17 @@ fn anchored_button(
     ic: IconName,
     enabled: bool,
     build: fn() -> Vec<Vec<menu::MItem>>,
-) -> NodeId {
+) -> NodeRef {
     let id = if enabled {
         ctl::menu_button(label, ic, move || {})
     } else {
         ctl::tool_button(label, None, false, move || {})
     };
-    let anchor = id;
-    with_rt_pub(move |rt| {
-        rt.nodes[anchor.index()].on_click =
-            Some(Box::new(move || menu::open_below(anchor, build())));
-    });
+    let anchor = id.clone();
+    {
+        let h = anchor.clone();
+        h.borrow_mut().on_click = Some(Box::new(move || menu::open_below(anchor.clone(), build())));
+    }
     id
 }
 
@@ -331,35 +568,45 @@ fn anchored_button(
 
 fn address_bar() {
     let colors = theme_colors();
+    let dark = colors.is_dark();
     let editing = state::address_edit();
     Row(
-        Modifier::new()
-            .fill_max_width()
-            .height(theme::ADDR_H)
-            .background(colors.Surface, 0.0)
-            .padding_ltrb(8.0, 4.0, 8.0, 4.0),
+        GlassOrBg(
+            Modifier::new()
+                .fill_max_width()
+                .height(theme::ADDR_H)
+                .padding_ltrb(8.0, 4.0, 8.0, 4.0),
+            glass_spec(),
+            theme::strip(dark),
+            0.0,
+        ),
         Arrangement::Start,
         CrossAxisAlignment::Center,
         move || {
             let box_id = add_node(
                 Policy::Box(Alignment::CenterStart),
-                Modifier::new()
-                    .weight(1.0, true)
-                    .height(30.0)
-                    .background(colors.surface_container, theme::R_FIELD)
-                    .padding_ltrb(6.0, 0.0, 6.0, 0.0),
+                GlassOrBg(
+                    Modifier::new()
+                        .weight(1.0, true)
+                        .height(30.0)
+                        .padding_ltrb(6.0, 0.0, 6.0, 0.0),
+                    glass_spec(),
+                    colors.surface_container,
+                    theme::R_FIELD,
+                ),
             );
-            with_rt_pub(move |rt| {
-                let n = &mut rt.nodes[box_id.index()];
+            ADDRESS_BOX.with(|a| *a.borrow_mut() = Some(box_id.clone()));
+            {
+                let mut n = box_id.borrow_mut();
                 if !editing {
-                    n.on_click = Some(Box::new(|| state::begin_address_edit()));
+                    n.on_click = Some(Box::new(|| dispatch(Intent::BeginAddress)));
                 }
-            });
-            with_content_scope(box_id, move || {
+            }
+            with_content_scope(box_id.clone(), move || {
                 if editing {
                     address_field();
                     if state::take_field_focus(state::Field::Address) {
-                        ctl::grab_field(box_id);
+                        ctl::grab_field(box_id.clone());
                     }
                 } else {
                     breadcrumbs();
@@ -369,6 +616,17 @@ fn address_bar() {
             search_box();
         },
     );
+}
+
+/// 逻辑坐标是否落在地址输入框内（点击外部 = 地址栏失焦）。
+pub fn address_hit(x: f32, y: f32) -> bool {
+    ADDRESS_BOX.with(|a| {
+        let Some(id) = a.borrow().clone() else {
+            return false;
+        };
+        let (ax, ay, aw, ah) = compose::layout::node_abs_rect(id);
+        x >= ax && x <= ax + aw && y >= ay && y <= ay + ah
+    })
 }
 
 /// 面包屑：宽度不够时把最前面的层级折进「…」（和 Win11 一样，深层路径不会顶掉搜索框）。
@@ -451,21 +709,26 @@ fn overflow_chip(hidden: Vec<(String, PathBuf)>) {
             );
         },
     );
-    let anchor = id;
-    with_rt_pub(move |rt| {
-        rt.nodes[anchor.index()].on_click = Some(Box::new(move || {
+    let anchor = id.clone();
+    {
+        let h = anchor.clone();
+        h.borrow_mut().on_click = Some(Box::new(move || {
             let section = hidden
                 .iter()
                 .map(|(l, p)| menu::MItem::new(l, menu::Act::Go).at(Some(p.clone())))
                 .collect::<Vec<_>>();
-            menu::open_below(anchor, vec![section]);
+            menu::open_below(anchor.clone(), vec![section]);
         }));
-    });
+    }
 }
 
 fn crumb(label: &str, target: PathBuf, last: bool) {
     let colors = theme_colors();
-    let fg = if last { colors.on_surface } else { colors.on_surface_variant };
+    let fg = if last {
+        colors.on_surface
+    } else {
+        colors.on_surface_variant
+    };
     let w = (theme::text_width(label, &theme::body(fg)) + 10.0).min(320.0);
     let t = target.clone();
     let label = label.to_string();
@@ -476,9 +739,15 @@ fn crumb(label: &str, target: PathBuf, last: bool) {
             Modifier::new().size(w, 24.0),
             4.0,
             true,
-            move || state::navigate(&t),
+            move || dispatch(Intent::Navigate(t.clone())),
             move || {
-                ctl::clip_text(&label, theme::body(fg), w - 10.0, 0, Modifier::new().height(24.0));
+                ctl::clip_text(
+                    &label,
+                    theme::body(fg),
+                    w - 10.0,
+                    0,
+                    Modifier::new().height(24.0),
+                );
             },
         );
     }
@@ -487,7 +756,14 @@ fn crumb(label: &str, target: PathBuf, last: bool) {
 fn address_field() {
     let st = state::address_state();
     BareTextField(st, "", Modifier::new().fill_max_width());
-    set_on_submit(st, move || state::end_address_edit(true));
+    // 回车提交要交「框里现在的文本」；模型里的 address_text 是进入编辑那一刻的快照，
+    // 读它会拿旧值导航回原目录。
+    set_on_submit(st, move || {
+        dispatch(Intent::EndAddress {
+            apply: true,
+            text: st.read_clone(),
+        })
+    });
 }
 
 fn search_box() {
@@ -495,29 +771,82 @@ fn search_box() {
     let st = state::search_state();
     let box_id = add_node(
         Policy::Box(Alignment::CenterStart),
-        Modifier::new()
-            .width(220.0)
-            .height(30.0)
-            .background(colors.surface_container, theme::R_FIELD)
-            .padding_ltrb(8.0, 0.0, 8.0, 0.0),
+        GlassOrBg(
+            Modifier::new()
+                .width(220.0)
+                .height(30.0)
+                .padding_ltrb(8.0, 0.0, 8.0, 0.0),
+            glass_spec(),
+            colors.surface_container,
+            theme::R_FIELD,
+        ),
     );
-    with_content_scope(box_id, move || {
+    with_content_scope(box_id.clone(), move || {
         Row(
             Modifier::new(),
             Arrangement::Start,
             CrossAxisAlignment::Center,
             move || {
                 BareTextField(st, "搜索", Modifier::new().weight(1.0, false));
-                icon(IconName::Search, 14.0, colors.on_surface_variant, Modifier::new());
+                icon(
+                    IconName::Search,
+                    14.0,
+                    colors.on_surface_variant,
+                    Modifier::new(),
+                );
             },
         );
+        // 点框任意处都要进输入态：输入框节点埋在 Row 深处，真实鼠标点击可能落在
+        // 外层节点上而不是输入框上，这里像 `ctl::grab_field` 一样把整框的点击
+        // 转交给输入框节点（焦点、光标定位都由输入框自己的 on_click 完成）。
+        // 必须在内容闭包里做——content scope 是异步子组合，闭包外孩子还没组合出来。
+        {
+            let field = box_id
+                .borrow()
+                .children
+                .first()
+                .and_then(|row| row.borrow().children.first().cloned());
+            if let Some(field) = field {
+                if state::take_field_focus(state::Field::Search) {
+                    dispatch_click_at(field.clone(), 0.0, 0.0);
+                    InputSelectAll();
+                }
+                box_id.borrow_mut().on_click = Some(Box::new(move || {
+                    let (fx, fy, fw, fh) = compose::layout::node_abs_rect(field.clone());
+                    let (px, py) = compose::layout::last_pointer_global();
+                    let lx = (px - fx).clamp(0.0, fw.max(1.0));
+                    let ly = (py - fy).clamp(0.0, fh.max(1.0));
+                    dispatch_click_at(field.clone(), lx, ly);
+                }));
+            }
+        }
     });
     set_on_submit(st, move || {
         let q = st.read_clone();
         if !q.is_empty() {
-            state::search_recursive(q);
+            dispatch(Intent::SearchRecursive(q));
         }
     });
+}
+
+/// 工具栏前进 / 后退按钮的历史下拉。
+fn history_menu(paths: Vec<PathBuf>) -> Vec<Vec<menu::MItem>> {
+    let items: Vec<menu::MItem> = paths
+        .into_iter()
+        .filter(|p| p.exists())
+        .map(|p| {
+            let label = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+            menu::MItem::new(&label, menu::Act::Go).at(Some(p))
+        })
+        .collect();
+    if items.is_empty() {
+        Vec::new()
+    } else {
+        vec![items]
+    }
 }
 
 // ══════════════════════════════ 主体 ══════════════════════════════
@@ -533,7 +862,10 @@ fn body() {
             sidebar();
             add_node(
                 Policy::Leaf,
-                Modifier::new().width(1.0).fill_max_height().background(colors.outline_variant, 0.0),
+                Modifier::new()
+                    .width(1.0)
+                    .fill_max_height()
+                    .background(colors.outline_variant, 0.0),
             );
             Box(
                 Modifier::new().weight(1.0, true),
@@ -595,7 +927,9 @@ fn error_bar(msg: &str) {
                 theme::body(fg),
                 avail,
                 0,
-                Modifier::new().height(26.0).padding_ltrb(8.0, 0.0, 0.0, 0.0),
+                Modifier::new()
+                    .height(26.0)
+                    .padding_ltrb(8.0, 0.0, 0.0, 0.0),
             );
         },
     );
@@ -608,43 +942,202 @@ fn sidebar() {
     let dark = colors.is_dark();
     let cur = state::current_path();
     Column(
-        Modifier::new()
-            .width(theme::SIDEBAR_W)
-            .fill_max_height()
-            .background(theme::sidebar_bg(dark), 0.0)
-            .padding_ltrb(6.0, 6.0, 6.0, 6.0)
-            .VerticalScroll(),
+        GlassOrBg(
+            Modifier::new()
+                .width(theme::SIDEBAR_W)
+                .fill_max_height()
+                .padding_ltrb(6.0, 6.0, 6.0, 6.0)
+                .VerticalScroll(),
+            glass_spec(),
+            theme::sidebar_bg(dark),
+            0.0,
+        ),
         Arrangement::Start,
         CrossAxisAlignment::Stretch,
         move || {
             let home = PathBuf::from(crate::fs::places::HOME_VIRTUAL);
             side_item(
-                KnownFolder::Home.label(),
+                &t(KnownFolder::Home.label()),
                 KnownFolder::Home.glyph(),
                 &home,
                 places::same_path(&cur, &home),
             );
+            let trash = PathBuf::from(places::TRASH_VIRTUAL);
+            side_item(
+                &t("回收站"),
+                Glyph::Trash,
+                &trash,
+                places::same_path(&cur, &trash),
+            );
             Spacer(Modifier::new().height(6.0));
-            group_label("快速访问");
-            for (kf, p) in places::quick_access() {
-                side_item(kf.label(), kf.glyph(), &p, places::same_path(&cur, &p));
+            group_label(&t("快速访问"));
+            let mut qa: Vec<TreeRow> = places::quick_access()
+                .into_iter()
+                .map(|(kf, p)| TreeRow {
+                    label: t(kf.label()),
+                    glyph: kf.glyph(),
+                    path: p,
+                    depth: 0,
+                })
+                .collect();
+            expand_rows(&mut qa);
+            for r in &qa {
+                tree_row(r);
             }
             Spacer(Modifier::new().height(6.0));
-            group_label("此电脑");
-            let pc = PathBuf::from(places::THIS_PC);
-            side_item("此电脑", Glyph::Drive, &pc, places::same_path(&cur, &pc));
-            for v in places::volumes() {
-                drive_item(v, &cur);
-            }
-            if let Some(p) = places::known_folder_path(KnownFolder::Profile) {
-                let name = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "用户".to_string());
-                side_item(&name, Glyph::Folder, &p, places::same_path(&cur, &p));
+            group_label(&t("此电脑"));
+            // 分组标题本身已经是「此电脑」，不再重复渲染同名可展开节点；
+            // 磁盘卷直接作为一级树节点出现。
+            let mut pc: Vec<TreeRow> = places::volumes()
+                .into_iter()
+                .map(|v| TreeRow {
+                    label: places::volume_display_name(&v),
+                    glyph: v.kind.glyph(),
+                    path: v.root,
+                    depth: 0,
+                })
+                .collect();
+            expand_rows(&mut pc);
+            for r in &pc {
+                tree_row(r);
             }
         },
     );
+}
+
+/// 树节点一级的缩进宽度。
+const TREE_INDENT: f32 = 14.0;
+
+/// 侧栏导航树扁平化后的一行（可见项）。
+struct TreeRow {
+    label: String,
+    glyph: Glyph,
+    path: PathBuf,
+    depth: usize,
+}
+
+/// 就地展开：对每一行，若处于展开态，就把其子节点插到正后方（深度 +1），
+/// 再从头循环处理新插入的行，得到 DFS 前序的可见序列。
+/// 组合期只在 Column 作用域里顺序追加节点，避免递归式跨 `with_content_scope`
+/// 续写子节点导致的布局错位（内容堆积）。
+fn expand_rows(rows: &mut Vec<TreeRow>) {
+    let mut i = 0;
+    while i < rows.len() {
+        let (expanded, depth, path) = {
+            let r = &rows[i];
+            (
+                state::tree_is_expanded(&r.path),
+                r.depth + 1,
+                r.path.clone(),
+            )
+        };
+        if expanded {
+            let mut kids: Vec<TreeRow> = Vec::new();
+            if places::same_path(&path, std::path::Path::new(places::THIS_PC)) {
+                for v in places::volumes() {
+                    kids.push(TreeRow {
+                        label: places::volume_display_name(&v),
+                        glyph: v.kind.glyph(),
+                        path: v.root,
+                        depth,
+                    });
+                }
+            } else {
+                for (name, p) in places::child_dirs(&path) {
+                    kids.push(TreeRow {
+                        label: name,
+                        glyph: Glyph::Folder,
+                        path: p,
+                        depth,
+                    });
+                }
+            }
+            rows.splice(i + 1..i + 1, kids);
+        }
+        i += 1;
+    }
+}
+
+/// 侧栏导航树的一行：缩进 + 展开箭头 + 图标 + 文本。点箭头展开/折叠，点其余部分进入该目录。
+/// 只渲染自身一行，子节点由 `expand_rows` 预先展开成扁平序列后顺序渲染。
+fn tree_row(r: &TreeRow) {
+    let colors = theme_colors();
+    let dark = colors.is_dark();
+    let cur = state::current_path();
+    let path = &r.path;
+    let active = places::same_path(&cur, path);
+    let expanded = state::tree_is_expanded(path);
+    let hovered = remember(|| mutableStateOf(false));
+    let is_h = hovered.get();
+    let bg = if active {
+        theme::selected(true, dark)
+    } else if is_h {
+        theme::hover(dark)
+    } else {
+        Color::TRANSPARENT
+    };
+    let indent = 4.0 + r.depth as f32 * TREE_INDENT;
+    let id = add_node(
+        Policy::Row {
+            arrangement: Arrangement::Start,
+            cross: CrossAxisAlignment::Center,
+        },
+        Modifier::new()
+            .fill_max_width()
+            .height(theme::SIDE_ITEM_H)
+            .background(bg, 4.0)
+            .padding_ltrb(indent, 0.0, 6.0, 0.0),
+    );
+    let p = path.clone();
+    let l = r.label.clone();
+    let glyph = r.glyph;
+    // 箭头命中区：从行首到缩进 + 箭头宽（18px）为止，其余落在文本/图标上算导航。
+    let chev_end = indent + 18.0;
+    {
+        let h = id.clone();
+        let mut n = h.borrow_mut();
+        let nav = p.clone();
+        let tog = p.clone();
+        n.on_click = Some(Box::new(move || {
+            let (lx, _) = last_click_local();
+            if lx < chev_end {
+                dispatch(Intent::ToggleTree(tog.clone()));
+            } else {
+                dispatch(Intent::Navigate(nav.clone()));
+            }
+        }));
+        n.hover_handler = Some(Box::new(move |e| hovered.set(e)));
+        let menu_p = p.clone();
+        n.on_secondary_click = Some(Box::new(move || {
+            let p = menu_p.clone();
+            menu::open_at_cursor(vec![vec![
+                menu::MItem::new(&t("在新标签页中打开"), menu::Act::OpenTab).at(Some(p.clone())),
+                menu::MItem::new(&t("在文件资源管理器中显示"), menu::Act::Reveal)
+                    .at(Some(p.clone())),
+                menu::MItem::new(&t("在终端中打开"), menu::Act::OpenTerminal).at(Some(p.clone())),
+                menu::MItem::new(&t("复制路径"), menu::Act::CopyPath).at(Some(p)),
+            ]]);
+        }));
+    }
+    let chev = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let fg = colors.on_surface_variant;
+    with_content_scope(id, move || {
+        Box(Modifier::new().width(18.0), Alignment::Center, move || {
+            icon(chev, 10.0, fg, Modifier::new())
+        });
+        icons::entry_icon(glyph, 16.0, Modifier::new());
+        ctl::clip_text(
+            &l,
+            theme::body(colors.on_surface),
+            (theme::SIDEBAR_W - indent - 48.0).max(30.0),
+            0,
+            Modifier::new().padding_ltrb(7.0, 0.0, 0.0, 0.0),
+        );
+    });
 }
 
 fn group_label(text: &str) {
@@ -654,7 +1147,9 @@ fn group_label(text: &str) {
         theme::caption(colors.on_surface_variant),
         theme::SIDEBAR_W - 30.0,
         0,
-        Modifier::new().height(22.0).padding_ltrb(8.0, 0.0, 0.0, 0.0),
+        Modifier::new()
+            .height(22.0)
+            .padding_ltrb(8.0, 0.0, 0.0, 0.0),
     );
 }
 
@@ -670,7 +1165,10 @@ fn side_item(label: &str, glyph: Glyph, path: &PathBuf, active: bool) {
         Color::TRANSPARENT
     };
     let id = add_node(
-        Policy::Row { arrangement: Arrangement::Start, cross: CrossAxisAlignment::Center },
+        Policy::Row {
+            arrangement: Arrangement::Start,
+            cross: CrossAxisAlignment::Center,
+        },
         Modifier::new()
             .fill_max_width()
             .height(theme::SIDE_ITEM_H)
@@ -679,21 +1177,23 @@ fn side_item(label: &str, glyph: Glyph, path: &PathBuf, active: bool) {
     );
     let p = path.clone();
     let l = label.to_string();
-    with_rt_pub(move |rt| {
-        let n = &mut rt.nodes[id.index()];
+    {
+        let h = id.clone();
+        let mut n = h.borrow_mut();
         let nav = p.clone();
-        n.on_click = Some(Box::new(move || state::navigate(&nav)));
+        n.on_click = Some(Box::new(move || dispatch(Intent::Navigate(nav.clone()))));
         n.hover_handler = Some(Box::new(move |e| hovered.set(e)));
         n.on_secondary_click = Some(Box::new(move || {
             let p = p.clone();
             menu::open_at_cursor(vec![vec![
-                menu::MItem::new("在新标签页中打开", menu::Act::OpenTab).at(Some(p.clone())),
-                menu::MItem::new("在文件资源管理器中显示", menu::Act::Reveal).at(Some(p.clone())),
-                menu::MItem::new("在终端中打开", menu::Act::OpenTerminal).at(Some(p.clone())),
-                menu::MItem::new("复制路径", menu::Act::CopyPath).at(Some(p)),
+                menu::MItem::new(&t("在新标签页中打开"), menu::Act::OpenTab).at(Some(p.clone())),
+                menu::MItem::new(&t("在文件资源管理器中显示"), menu::Act::Reveal)
+                    .at(Some(p.clone())),
+                menu::MItem::new(&t("在终端中打开"), menu::Act::OpenTerminal).at(Some(p.clone())),
+                menu::MItem::new(&t("复制路径"), menu::Act::CopyPath).at(Some(p)),
             ]]);
         }));
-    });
+    }
     with_content_scope(id, move || {
         icons::entry_icon(glyph, 17.0, Modifier::new());
         ctl::clip_text(
@@ -703,100 +1203,6 @@ fn side_item(label: &str, glyph: Glyph, path: &PathBuf, active: bool) {
             0,
             Modifier::new().padding_ltrb(9.0, 0.0, 0.0, 0.0),
         );
-    });
-}
-
-fn drive_item(v: places::Volume, cur: &PathBuf) {
-    let colors = theme_colors();
-    let dark = colors.is_dark();
-    let name = places::volume_display_name(&v);
-    let active = places::same_path(cur, &v.root);
-    let glyph = v.kind.glyph();
-    let (used, has_disk) = if v.total > 0 {
-        (1.0 - (v.free as f32 / v.total as f32), true)
-    } else {
-        (0.0, false)
-    };
-    let hovered = remember(|| mutableStateOf(false));
-    let bg = if active {
-        theme::selected(true, dark)
-    } else if hovered.get() {
-        theme::hover(dark)
-    } else {
-        Color::TRANSPARENT
-    };
-    let id = add_node(
-        Policy::Column { arrangement: Arrangement::Center, cross: CrossAxisAlignment::Stretch },
-        Modifier::new()
-            .fill_max_width()
-            .height(theme::SIDE_ITEM_H + 4.0)
-            .background(bg, 4.0)
-            .padding_ltrb(8.0, 2.0, 8.0, 2.0),
-    );
-    let root = v.root.clone();
-    with_rt_pub(move |rt| {
-        let n = &mut rt.nodes[id.index()];
-        let nav = root.clone();
-        n.on_click = Some(Box::new(move || state::navigate(&nav)));
-        n.hover_handler = Some(Box::new(move |e| hovered.set(e)));
-        n.on_secondary_click = Some(Box::new(move || {
-            let p = root.clone();
-            menu::open_at_cursor(vec![vec![
-                menu::MItem::new("在新标签页中打开", menu::Act::OpenTab).at(Some(p.clone())),
-                menu::MItem::new("在终端中打开", menu::Act::OpenTerminal).at(Some(p.clone())),
-                menu::MItem::new("在文件资源管理器中显示", menu::Act::Reveal).at(Some(p)),
-            ]]);
-        }));
-    });
-    with_content_scope(id, move || {
-        let name = name.clone();
-        Row(
-            Modifier::new(),
-            Arrangement::Start,
-            CrossAxisAlignment::Center,
-            move || {
-                icons::entry_icon(glyph, 16.0, Modifier::new());
-                ctl::clip_text(
-                    &name,
-                    theme::body(colors.on_surface),
-                    theme::SIDEBAR_W - 52.0,
-                    0,
-                    Modifier::new().padding_ltrb(9.0, 0.0, 0.0, 0.0),
-                );
-            },
-        );
-        if has_disk {
-            let frac = used;
-            Box(
-                Modifier::new().padding_ltrb(25.0, 2.0, 0.0, 0.0).height(3.0),
-                Alignment::CenterStart,
-                move || {
-                    ctl::fill(
-                        Modifier::new().fill_max_width().height(3.0),
-                        colors.outline_variant,
-                        1.5,
-                    );
-                    let bar = add_node(
-                        Policy::Leaf,
-                        Modifier::new()
-                            .width((theme::SIDEBAR_W - 50.0) * frac.clamp(0.0, 1.0))
-                            .height(3.0)
-                            .offset(-25.0, 0.0),
-                    );
-                    let c = if frac > 0.9 {
-                        Color::hex(0xC94A10)
-                    } else {
-                        theme::accent(dark)
-                    };
-                    with_rt_pub(move |rt| {
-                        rt.nodes[bar.index()].draw =
-                            Some(Box::new(move |b: &mut DrawBuilder, x, y, w, h| {
-                                b.fill_rrect(x, y, w, h, 1.5, c);
-                            }));
-                    });
-                },
-            );
-        }
     });
 }
 
@@ -810,11 +1216,15 @@ fn status_bar() {
     let space = state::space_text();
     let preview_on = state::preview_open();
     Row(
-        Modifier::new()
-            .fill_max_width()
-            .height(theme::STATUS_H)
-            .background(theme::strip(dark), 0.0)
-            .padding_ltrb(12.0, 0.0, 12.0, 0.0),
+        GlassOrBg(
+            Modifier::new()
+                .fill_max_width()
+                .height(theme::STATUS_H)
+                .padding_ltrb(12.0, 0.0, 12.0, 0.0),
+            glass_spec(),
+            theme::strip(dark),
+            0.0,
+        ),
         Arrangement::Start,
         CrossAxisAlignment::Center,
         move || {
@@ -830,7 +1240,7 @@ fn status_bar() {
                 ctl::clip_text(
                     &sel,
                     theme::caption(colors.on_surface),
-                    300.0,
+                    480.0,
                     2,
                     Modifier::new().height(theme::STATUS_H),
                 );
@@ -839,16 +1249,14 @@ fn status_bar() {
             if !space.is_empty() {
                 let id = add_node(Policy::Leaf, Modifier::new().size(22.0, 16.0));
                 let fg = colors.on_surface_variant;
-                with_rt_pub(move |rt| {
-                    rt.nodes[id.index()].draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, _w, h| {
-                        b.stroke_rrect(x, y + h * 0.28, 20.0, h * 0.5, 2.0, fg, 1.0);
-                    }));
-                });
+                id.borrow_mut().draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, _w, h| {
+                    b.stroke_rrect(x, y + h * 0.28, 20.0, h * 0.5, 2.0, fg, 1.0);
+                }));
                 Spacer(Modifier::new().width(6.0));
                 ctl::clip_text(
                     &space,
                     theme::caption(colors.on_surface_variant),
-                    260.0,
+                    220.0,
                     0,
                     Modifier::new().height(theme::STATUS_H),
                 );

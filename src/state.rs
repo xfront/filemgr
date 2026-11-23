@@ -1,20 +1,26 @@
-//! 应用状态：模型放在线程局部的 `RefCell<Model>` 里，UI 只订阅一个 `revision` 计数。
+//! Model 层 + 视图只读投影：MVI 里的「M」，外加把状态喂给组合期的那套 getter。
 //!
-//! 为什么不把 `Vec<FsEntry>` 塞进 `MutableState`：10 万条目录时每次重组都要克隆整个列表
+//! 模型放在线程局部的 `RefCell<Model>` 里，UI 只订阅一个 `revision` 计数。为什么不把
+//! `Vec<FsEntry>` 塞进 `MutableState`：10 万条目录时每次重组都要克隆整个列表
 //! （`MutableState::get()` 返回克隆），会把「永不冻结」变成「每帧拷贝几十 MB」。现在重组
 //! 只 bump 一个 u64，列表按可见行下标取条目，成本与可见行数成正比。
+//!
+//! 这里**没有**任何「改状态」的函数：所有转移都在 `crate::mvi::reducer`，入口是
+//! `crate::mvi::dispatch(Intent)`。本文件只留三类东西——数据定义、组合期要读的快照、
+//! 以及文本框这类「视图侧缓冲」与模型的桥。
 
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use compose::runtime::MutableState;
+use compose::runtime::{MutableState, mutableStateOf};
 
-use crate::fs::entry::{Category, FsEntry, SortKey, SortSpec, matches_query, sort_indices};
-use crate::fs::ops::{ConflictPolicy, OpMsg, UndoStep};
-use crate::fs::places::{self, HOME_VIRTUAL, THIS_PC};
-use crate::fs::scan::{self, ScanMsg};
+use crate::fs::entry::{Category, FsEntry, SortSpec};
+use crate::fs::open_with::OpenWithApp;
+use crate::fs::ops::UndoStep;
+use crate::fs::places::{self, HOME_VIRTUAL, THIS_PC, TRASH_VIRTUAL};
+use crate::ui::menu::MItem;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
@@ -25,6 +31,25 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
+    /// 持久化用的稳定编号（不要调整顺序，老配置要能继续读）。
+    pub fn id(self) -> u8 {
+        match self {
+            Self::Details => 0,
+            Self::LargeIcons => 1,
+            Self::MediumIcons => 2,
+            Self::List => 3,
+        }
+    }
+
+    pub fn from_id(id: u8) -> Self {
+        match id {
+            1 => Self::LargeIcons,
+            2 => Self::MediumIcons,
+            3 => Self::List,
+            _ => Self::Details,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Details => "详细信息",
@@ -58,6 +83,10 @@ pub fn is_home(path: &Path) -> bool {
 pub fn is_this_pc(path: &Path) -> bool {
     let t = path.to_string_lossy();
     t == THIS_PC || t.starts_with("::{")
+}
+
+pub fn is_trash(path: &Path) -> bool {
+    path.to_string_lossy() == TRASH_VIRTUAL
 }
 
 pub fn is_virtual(path: &Path) -> bool {
@@ -98,10 +127,12 @@ pub struct Tab {
     /// 新建后还没进列表的条目：扫描结果到位时再进入行内重命名。
     pub pending_rename: Option<PathBuf>,
     pub search: Option<SearchState>,
+    /// 本标签页专属的侧栏导航树展开态（各标签页互不共用）。
+    pub tree_expanded: HashSet<PathBuf>,
 }
 
 impl Tab {
-    fn new(id: u64, path: PathBuf) -> Self {
+    pub(crate) fn new(id: u64, path: PathBuf) -> Self {
         Self {
             id,
             path,
@@ -122,6 +153,7 @@ impl Tab {
             pending_rename: None,
             category: Category::All,
             search: None,
+            tree_expanded: HashSet::new(),
         }
     }
 
@@ -169,13 +201,8 @@ impl Tab {
     }
 }
 
-/// 等待执行的粘贴操作（冲突对话框回答后才跑）。
-#[derive(Clone)]
-pub struct PendingOp {
-    pub kind: ClipKind,
-    pub items: Vec<PathBuf>,
-    pub dest: PathBuf,
-}
+/// 等待执行的粘贴操作（冲突对话框回答后才跑）。定义在 MVI 层：它是意图的载荷。
+pub use crate::mvi::PendingOp;
 
 pub struct ConflictReq {
     pub items: Vec<(PathBuf, PathBuf)>,
@@ -190,6 +217,32 @@ pub struct Progress {
     pub op: PendingOp,
 }
 
+/// “打开方式”对话框快照：目标文件、候选程序与用户当前选择。
+#[derive(Clone, Debug)]
+pub struct OpenWithReq {
+    pub paths: Vec<PathBuf>,
+    pub apps: Vec<OpenWithApp>,
+    pub selected: usize,
+    pub set_default: bool,
+    /// 所有目标文件扩展名相同才有意义；否则禁用“设为默认”。
+    pub ext: Option<String>,
+    pub default_id: Option<String>,
+}
+
+/// 右键菜单 / 子菜单的视图状态。放在模型里，避免再用一组 thread_local 保存浮层开关。
+#[derive(Clone, Debug, Default)]
+pub struct MenuState {
+    pub open: bool,
+    pub pos: (f32, f32),
+    pub sections: Vec<Vec<MItem>>,
+    pub sub_open: bool,
+    pub sub_pos: (f32, f32),
+    pub sub_sections: Vec<Vec<MItem>>,
+    pub sub_rect: (f32, f32, f32, f32),
+    /// 子菜单延时关闭令牌：父项 leave 后给鼠标移入子菜单留一点时间。
+    pub sub_close_token: u64,
+}
+
 pub struct Model {
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -199,8 +252,14 @@ pub struct Model {
     pub conflict: Option<ConflictReq>,
     pub progress: Option<Progress>,
     pub toast: Option<String>,
+    /// 提示气泡的代次：新提示会让旧定时器失效，避免旧定时器抹掉新提示。
+    pub toast_gen: u64,
     pub quick_look: Option<PathBuf>,
     pub props: Option<PathBuf>,
+    /// 「打开方式」对话框的当前快照。
+    pub open_with: Option<OpenWithReq>,
+    /// 右键菜单 / 子菜单状态。
+    pub menu: MenuState,
     /// Shift+Delete 等待确认的永久删除请求。
     pub purge: Option<Vec<PathBuf>>,
     pub show_hidden: bool,
@@ -210,21 +269,33 @@ pub struct Model {
     pub address_text: String,
     pub recent: Vec<PathBuf>,
     pub next_id: u64,
+    /// 后台任务（扫描 / 搜索 / 传输）的发号器：归约自己发号，发起动作时才不必等回执。
+    pub next_token: u64,
+    /// 系统回报的真实最大化状态（自绘按钮要据此画「最大化 / 还原」）。
+    pub maximized: bool,
+    /// 启动意图是否已经处理过（首个目录的后台扫描只发一次）。
+    pub booted: bool,
+    /// 状态版本号：归约每改一次数据就加一，`store` 据此决定要不要重组。
+    pub stamp: u64,
 }
 
 impl Model {
-    fn new() -> Self {
-        let first = START_PATH.get().cloned().unwrap_or_else(|| PathBuf::from(HOME_VIRTUAL));
+    pub(crate) fn new() -> Self {
+        let first = START_PATH
+            .get()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(HOME_VIRTUAL));
         let mut tab = Tab::new(1, first.clone());
         if is_home(&first) {
-            tab.entries = places::home_entries();
+            tab.entries = places::home_entries(false);
             tab.view = (0..tab.entries.len()).collect();
         } else if is_this_pc(&first) {
             tab.entries = places::volume_entries();
             tab.view = (0..tab.entries.len()).collect();
         } else {
+            // 扫描由 Startup 意图发起，建模型不发后台任务（token = 0 表示还没发起）。
             tab.loading = true;
-            tab.token = scan::start_scan(tab.id, &first);
+            tab.token = 0;
         }
         Self {
             tabs: vec![tab],
@@ -235,8 +306,11 @@ impl Model {
             conflict: None,
             progress: None,
             toast: None,
+            toast_gen: 0,
             quick_look: None,
             props: None,
+            open_with: None,
+            menu: MenuState::default(),
             purge: None,
             show_hidden: false,
             show_preview: false,
@@ -245,6 +319,10 @@ impl Model {
             address_text: first.to_string_lossy().into_owned(),
             recent: Vec::new(),
             next_id: 2,
+            next_token: 0,
+            maximized: false,
+            booted: false,
+            stamp: 0,
         }
     }
 
@@ -252,7 +330,7 @@ impl Model {
         &self.tabs[self.active.min(self.tabs.len() - 1)]
     }
 
-    fn tab_mut(&mut self) -> &mut Tab {
+    pub(crate) fn tab_mut(&mut self) -> &mut Tab {
         let i = self.active.min(self.tabs.len() - 1);
         &mut self.tabs[i]
     }
@@ -267,6 +345,8 @@ pub fn set_start_path(p: PathBuf) {
 
 thread_local! {
     static MODEL: RefCell<Model> = RefCell::new(Model::new());
+    /// 固定 Panel 的组合上下文：面板内的只读快照都取这个标签页，而不是当前活动标签。
+    static CURRENT_TAB: Cell<Option<u64>> = const { Cell::new(None) };
     static REV: RefCell<Option<MutableState<u64>>> = const { RefCell::new(None) };
     static DARK: RefCell<Option<MutableState<bool>>> = const { RefCell::new(None) };
     static RENAME: RefCell<Option<MutableState<String>>> = const { RefCell::new(None) };
@@ -274,17 +354,147 @@ thread_local! {
     static ADDRESS: RefCell<Option<MutableState<String>>> = const { RefCell::new(None) };
     /// 上一次从搜索框读到的文本，用来区分「用户敲了框」和「模型换了 query」。
     static SEARCH_LAST: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 应用级默认视图，首次访问时从外部配置读入。
+    static DEFAULT_VIEW: Cell<Option<ViewMode>> = const { Cell::new(None) };
+    static THEME_INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+    static THEME_STATE: RefCell<Option<MutableState<usize>>> = const { RefCell::new(None) };
     /// 上次从搜索框推入模型的文本：用来区分「用户改了框」与「模型改了 query」。
     static SEARCH_PUSHED: RefCell<String> = const { RefCell::new(String::new()) };
     /// 需要抢一次键盘焦点的编辑框（引擎只在点击时聚焦文本框，键盘入口得自己补）。
     static FOCUS_REQUEST: Cell<Option<Field>> = const { Cell::new(None) };
 }
 
+fn config_path() -> PathBuf {
+    crate::fs::ops::user_data_dir().join("config.tsv")
+}
+
+/// 外部配置里的一个键值（`key<TAB>value`），不存在返回 `None`。
+pub fn config_get(key: &str) -> Option<String> {
+    let prefix = format!("{key}\t");
+    std::fs::read_to_string(config_path())
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(|v| v.trim().to_string()))
+}
+
+/// 写外部配置；写盘失败时内存里仍然生效。
+pub fn config_set(key: &str, value: &str) {
+    if let Some(parent) = config_path().parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let text = std::fs::read_to_string(config_path()).unwrap_or_default();
+    let prefix = format!("{key}\t");
+    let found = text.lines().any(|line| line.starts_with(&prefix));
+    let updated = if found {
+        text.lines()
+            .map(|line| {
+                if line.starts_with(&prefix) {
+                    format!("{prefix}{value}")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        let mut s = text.trim_end_matches('\n').to_string();
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        s.push_str(&format!("{prefix}{value}"));
+        s
+    };
+    let _ = std::fs::write(config_path(), format!("{updated}\n"));
+}
+
+/// 应用级默认视图：从外部配置读一次，之后以内存缓存为准。
+pub fn default_view_mode() -> ViewMode {
+    if let Some(mode) = DEFAULT_VIEW.get() {
+        return mode;
+    }
+    let mode = config_get("view")
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(ViewMode::from_id)
+        .unwrap_or(ViewMode::Details);
+    DEFAULT_VIEW.set(Some(mode));
+    mode
+}
+
+pub fn save_default_view_mode(mode: ViewMode) {
+    DEFAULT_VIEW.set(Some(mode));
+    config_set("view", &mode.id().to_string());
+}
+
+/// 当前主题编号，首次从外部配置读入。
+pub fn theme_id() -> usize {
+    if let Some(id) = THEME_INDEX.get() {
+        return id;
+    }
+    let max = crate::ui::theme::THEMES.len().saturating_sub(1);
+    let id = config_get("theme")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(max);
+    THEME_INDEX.set(Some(id));
+    id
+}
+
+/// 供 App::content 订阅的主题状态：切换后整棵主题子树重组。
+pub fn theme_state() -> MutableState<usize> {
+    THEME_STATE.with(|c| {
+        if c.borrow().is_none() {
+            *c.borrow_mut() = Some(mutableStateOf(theme_id()));
+        }
+        c.borrow().clone().unwrap()
+    })
+}
+
+pub fn set_theme_id(id: usize) {
+    let max = crate::ui::theme::THEMES.len().saturating_sub(1);
+    let id = id.min(max);
+    THEME_INDEX.set(Some(id));
+    theme_state().set(id);
+    config_set("theme", &id.to_string());
+}
+
+/// 液态玻璃的启动值（外部配置）。
+pub fn liquid_glass_default() -> bool {
+    config_get("glass").map(|v| v == "1").unwrap_or(false)
+}
+
+pub fn save_liquid_glass(on: bool) {
+    config_set("glass", if on { "1" } else { "0" });
+}
+
+/// 扩展名对应的配置键（统一小写、不带前导点）。
+pub fn open_with_key(ext: &str) -> String {
+    format!("open_with.{}", ext.trim().trim_start_matches('.').to_lowercase())
+}
+
+/// 读取某类文件保存的默认打开方式。
+pub fn default_open_with(ext: &str) -> Option<String> {
+    let key = open_with_key(ext);
+    if key == "open_with." {
+        return None;
+    }
+    config_get(&key).filter(|v| !v.is_empty())
+}
+
+/// 保存某类文件的默认打开方式。
+pub fn save_default_open_with(ext: &str, app_id: &str) {
+    let key = open_with_key(ext);
+    if key == "open_with." {
+        return;
+    }
+    config_set(&key, app_id);
+}
+
 /// 应用里能被键盘入口打开的文本框。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Rename,
     Address,
+    Search,
 }
 
 /// 请求 `kind` 对应的编辑框在下一帧抢焦点。
@@ -306,17 +516,16 @@ pub fn take_field_focus(kind: Field) -> bool {
 }
 
 /// 地址栏编辑框的文本状态：平台输入框（聚焦时）和快捷键手动编辑（未聚焦时）写同一个状态。
+/// 里面的值由 `sync_address_field` 从模型回填，初值给空串即可（非编辑态画的是模型）。
 pub fn address_state() -> MutableState<String> {
     ADDRESS.with(|a| {
         let mut a = a.borrow_mut();
-        let st = *a.get_or_insert_with(|| {
-            compose::runtime::mutableStateOf(peek(|m| m.address_text.clone()))
-        });
+        let st = *a.get_or_insert_with(|| compose::runtime::mutableStateOf(String::new()));
         st
     })
 }
 
-/// 搜索框状态（与活动标签的 `query` 双向对齐，见 `sync_search`）。
+/// 搜索框状态（与活动标签的 `query` 双向对齐，见 `sync_search_field`）。
 pub fn search_state() -> MutableState<String> {
     SEARCH.with(|s| {
         let mut s = s.borrow_mut();
@@ -325,22 +534,33 @@ pub fn search_state() -> MutableState<String> {
     })
 }
 
-/// 每帧对齐搜索框与当前标签的过滤词。
-fn sync_search() -> bool {
+/// 搜索框 → 意图的桥：只有「用户在框里改了字」才返回新文本。
+///
+/// 平台输入框的内容只能在帧里读回来，所以这里要分辨是谁改的：文本和上次读到的不一样
+/// 就是用户敲的，交给 `Intent::Query`；只是模型换了（导航、Esc 清空），就把模型值回填
+/// 进框，不算用户输入。
+pub fn sync_search_field() -> Option<String> {
     let cur = search_state().read_clone();
     let last = SEARCH_LAST.with(|c| c.borrow().clone());
-    let model = peek(|m| m.tab().query.clone());
+    let model = peek_tab(|t| t.query.clone());
     if cur != last {
         SEARCH_LAST.with(|c| *c.borrow_mut() = cur.clone());
         if cur != model {
-            set_query(cur);
-            return true;
+            return Some(cur);
         }
     } else if model != cur {
         search_state().set(model.clone());
         SEARCH_LAST.with(|c| *c.borrow_mut() = model);
     }
-    false
+    None
+}
+
+/// 地址栏输入框回填（模型 → 视图）：值没变就不写，免得每帧白白失效一次重组。
+pub fn sync_address_field(text: &str) {
+    let st = address_state();
+    if st.read_clone() != text {
+        st.set(text.to_string());
+    }
 }
 
 /// 登记对 `revision` 的读取依赖（在组合作用域里调用）。
@@ -357,7 +577,7 @@ pub fn revision_state() -> MutableState<u64> {
 pub fn dark_state() -> MutableState<bool> {
     DARK.with(|d| {
         let mut d = d.borrow_mut();
-        let st = d.get_or_insert_with(|| compose::runtime::mutableStateOf(peek(|m| m.dark)));
+        let st = d.get_or_insert_with(|| compose::runtime::mutableStateOf(false));
         *st
     })
 }
@@ -379,455 +599,52 @@ pub fn peek<R>(f: impl FnOnce(&Model) -> R) -> R {
     MODEL.with(|m| f(&m.borrow()))
 }
 
-/// 把 tab 切到 `path`：清空现场、按需后台扫描。`history` 决定是否记录前进/后退。
-fn load_tab(tab: &mut Tab, path: PathBuf, keep_history: bool) {
-    if keep_history && tab.path != path {
-        tab.back.push(tab.path.clone());
-        if tab.back.len() > 250 {
-            tab.back.remove(0);
-        }
-        tab.forward.clear();
-    }
-    tab.path = path;
-    tab.entries.clear();
-    tab.view.clear();
-    tab.selected.clear();
-    tab.focus = None;
-    tab.anchor = None;
-    tab.renaming = None;
-    tab.pending_rename = None;
-    tab.error = None;
-    tab.query.clear();
-    tab.search = None;
-    if is_home(&tab.path) {
-        tab.entries = places::home_entries();
-        tab.view = (0..tab.entries.len()).collect();
-        tab.loading = false;
-        tab.token = u64::MAX;
-    } else if is_this_pc(&tab.path) {
-        tab.entries = places::volume_entries();
-        tab.view = (0..tab.entries.len()).collect();
-        tab.loading = false;
-        tab.token = u64::MAX;
-    } else {
-        tab.loading = true;
-        tab.token = scan::start_scan(tab.id, &tab.path);
-    }
+/// 进入某个标签页的固定 Panel 组合上下文。
+pub fn with_tab_ctx<R>(id: u64, f: impl FnOnce() -> R) -> R {
+    let prev = CURRENT_TAB.with(|c| c.replace(Some(id)));
+    let out = f();
+    CURRENT_TAB.with(|c| c.set(prev));
+    out
 }
 
-// ══════════════════════════════ 导航 ══════════════════════════════
-
-pub fn navigate(path: &Path) {
-    let path = path.to_path_buf();
-    with_model(|m| {
-        load_tab(m.tab_mut(), path.clone(), true);
-        m.address_text = path.to_string_lossy().into_owned();
-        m.address_edit = false;
-        m.recent.retain(|p| *p != path);
-        m.recent.insert(0, path.clone());
-        m.recent.truncate(12);
-    });
-    bump();
+/// 面板快照要读的标签页：优先组合上下文，否则活动标签。
+fn tab_for(m: &Model) -> &Tab {
+    CURRENT_TAB
+        .with(|c| c.get())
+        .and_then(|id| m.tabs.iter().find(|t| t.id == id))
+        .unwrap_or_else(|| m.tab())
 }
 
-pub fn back() {
-    let prev = with_model(|m| {
-        let tab = m.tab_mut();
-        tab.back.pop()
-    });
-    let Some(prev) = prev else { return };
-    with_model(|m| {
-        let tab = m.tab_mut();
-        let cur = std::mem::replace(&mut tab.path, prev.clone());
-        tab.forward.push(cur);
-        load_tab_no_history(tab, prev.clone());
-        m.address_text = prev.to_string_lossy().into_owned();
-    });
-    bump();
+fn peek_tab<R>(f: impl FnOnce(&Tab) -> R) -> R {
+    peek(|m| f(tab_for(m)))
 }
 
-pub fn forward() {
-    let next = with_model(|m| m.tab_mut().forward.pop());
-    let Some(next) = next else { return };
-    with_model(|m| {
-        let tab = m.tab_mut();
-        let cur = std::mem::replace(&mut tab.path, next.clone());
-        tab.back.push(cur);
-        load_tab_no_history(tab, next.clone());
-        m.address_text = next.to_string_lossy().into_owned();
-    });
-    bump();
-}
-
-/// 标签页换内容或被关掉时，停掉它还在跑的递归搜索：结果已经没人收了。
-fn stop_search(tab: &Tab) {
-    if let Some(s) = &tab.search {
-        if !s.done {
-            scan::cancel_search(s.token);
-        }
-    }
-}
-
-fn load_tab_no_history(tab: &mut Tab, path: PathBuf) {
-    stop_search(tab);
-    let back = std::mem::take(&mut tab.back);
-    let fwd = std::mem::take(&mut tab.forward);
-    let mode = tab.view_mode;
-    let sort = tab.sort;
-    *tab = Tab::new(tab.id, path);
-    tab.back = back;
-    tab.forward = fwd;
-    tab.view_mode = mode;
-    tab.sort = sort;
-    if is_home(&tab.path) {
-        tab.entries = places::home_entries();
-        tab.view = (0..tab.entries.len()).collect();
-        tab.loading = false;
-    } else if is_this_pc(&tab.path) {
-        tab.entries = places::volume_entries();
-        tab.view = (0..tab.entries.len()).collect();
-        tab.loading = false;
-    } else {
-        tab.loading = true;
-        tab.token = scan::start_scan(tab.id, &tab.path);
-    }
-}
-
-pub fn up() {
-    let cur = peek(|m| m.tab().path.clone());    if is_home(&cur) || is_this_pc(&cur) {
-        return;
-    }
-    if let Some(p) = places::parent_dir(&cur) {
-        navigate(&p);
-    }
-}
-
-pub fn refresh() {
-    with_model(|m| {
-        let path = m.tab().path.clone();
-        load_tab_no_history(m.tab_mut(), path);
-    });
-    bump();
-}
-
-pub fn new_tab(path: Option<PathBuf>) {
-    with_model(|m| {
-        let p = path.unwrap_or_else(|| m.tab().path.clone());
-        let id = m.next_id;
-        m.next_id += 1;
-        let mut tab = Tab::new(id, p.clone());
-        if is_home(&p) {
-            tab.entries = places::home_entries();
-            tab.view = (0..tab.entries.len()).collect();
-        } else if is_this_pc(&p) {
-            tab.entries = places::volume_entries();
-            tab.view = (0..tab.entries.len()).collect();
-        } else {
-            tab.loading = true;
-            tab.token = scan::start_scan(id, &p);
-        }
-        m.tabs.push(tab);
-        m.active = m.tabs.len() - 1;
-        m.address_text = p.to_string_lossy().into_owned();
-    });
-    bump();
-}
-
-pub fn close_tab(i: usize) {
-    with_model(|m| {
-        if m.tabs.len() <= 1 || i >= m.tabs.len() {
-            return;
-        }
-        stop_search(&m.tabs[i]);
-        m.tabs.remove(i);
-        if m.active >= m.tabs.len() {
-            m.active = m.tabs.len() - 1;
-        }
-        m.address_text = m.tab().path.to_string_lossy().into_owned();
-    });
-    bump();
-}
-
-/// 只保留 `i` 这一个标签页。
-pub fn close_other_tabs(i: usize) {
-    with_model(|m| {
-        if m.tabs.len() <= 1 || i >= m.tabs.len() {
-            return;
-        }
-        for (k, t) in m.tabs.iter().enumerate() {
-            if k != i {
-                stop_search(t);
-            }
-        }
-        let keep = m.tabs.remove(i);
-        m.tabs = vec![keep];
-        m.active = 0;
-        m.address_text = m.tab().path.to_string_lossy().into_owned();
-    });
-    bump();
-}
+// ══════════════════════════ 快照：标签页 ══════════════════════════
 
 pub fn tab_path(i: usize) -> Option<PathBuf> {
     peek(|m| m.tabs.get(i).map(|t| t.path.clone()))
 }
 
-pub fn activate_tab(i: usize) {
-    with_model(|m| {
-        if i < m.tabs.len() {
-            m.active = i;
-            m.address_text = m.tab().path.to_string_lossy().into_owned();
-            m.address_edit = false;
-        }
-    });
-    bump();
-}
-
-pub fn move_tab(from: usize, to: usize) {
-    with_model(|m| {
-        if from >= m.tabs.len() || to >= m.tabs.len() || from == to {
-            return;
-        }
-        let t = m.tabs.remove(from);
-        m.tabs.insert(to, t);
-        m.active = to;
-    });
-    bump();
-}
-
-// ══════════════════════════════ 列表状态 ══════════════════════════════
-
-pub fn set_sort(key: SortKey) {
-    with_model(|m| {
-        let tab = m.tab_mut();
-        tab.sort.asc = if tab.sort.key == key { !tab.sort.asc } else { true };
-        tab.sort.key = key;
-    });
-    rebuild_view();
-}
-
-pub fn set_folders_first(on: bool) {
-    with_model(|m| m.tab_mut().sort.folders_first = on);
-    rebuild_view();
-}
-
-pub fn set_view_mode(mode: ViewMode) {
-    with_model(|m| m.tab_mut().view_mode = mode);
-    bump();
-}
-
-pub fn set_query(q: String) {
-    with_model(|m| {
-        let tab = m.tab_mut();
-        tab.query = q.clone();
-        if q.is_empty() {
-            tab.search = None;
-        }
-    });
-    rebuild_view();
-}
-
-/// 搜索框回车：当前目录递归搜索（后台线程，可被下一次导航取代）。
-pub fn search_recursive(pattern: String) {
-    let root = peek(|m| m.tab().path.clone());
-    if is_virtual(&root) {
-        return;
-    }
-    let token = scan::start_search(root.clone(), pattern.clone());
-    with_model(|m| {
-        let tab = m.tab_mut();
-        tab.search = Some(SearchState {
-            token,
-            root,
-            hits: Vec::new(),
-            scanned: 0,
-            done: false,
-        });
-        tab.query = pattern;
-        tab.selected.clear();
-    });
-    bump();
-}
-
-/// 按当前 query + sort 重建可见行。
-pub fn rebuild_view() {
-    with_model(|m| {
-        let tab = m.tab_mut();
-        rebuild_in(tab);
-    });
-    bump();
-}
-
-fn rebuild_in(tab: &mut Tab) {
-    if tab.search.is_some() {
-        return;
-    }
-    let q = tab.query.clone();
-    let cat = tab.category;
-    let mut idx: Vec<usize> = (0..tab.entries.len())
-        .filter(|&i| (q.is_empty() || matches_query(&tab.entries[i], &q)) && cat.accepts(&tab.entries[i]))
-        .collect();
-    sort_indices(&mut idx, &tab.entries, tab.sort);
-    tab.view = idx;
-}
-
-/// 「筛选器」：全部 / 文件夹 / 文档 / 图片 …
-pub fn set_category(c: Category) {
-    with_model(|m| m.tab_mut().category = c);
-    rebuild_view();
-}
+// ══════════════════════════ 快照：视图设置 ═════════════════════════
 
 pub fn category() -> Category {
-    peek(|m| m.tab().category)
+    peek_tab(|t| t.category)
 }
 
-pub fn set_sort_ascending(on: bool) {
-    with_model(|m| m.tab_mut().sort.asc = on);
-    rebuild_view();
-}
-
-// ══════════════════════════════ 选择 ══════════════════════════════
-
-pub fn clear_selection() {
-    with_model(|m| {
-        let tab = m.tab_mut();
-        tab.selected.clear();
-        tab.anchor = None;
-    });
-    bump();
-}
-
-pub fn select_row(i: usize, ctrl: bool, shift: bool) {
-    with_model(|m| {
-        let tab = m.tab_mut();
-        let Some(entry) = tab.row(i).cloned() else { return };
-        let count = tab.row_count();
-        if shift {
-            let anchor = tab.anchor.unwrap_or(i);
-            let (lo, hi) = (anchor.min(i), anchor.max(i));
-            if !ctrl {
-                tab.selected.clear();
-            }
-            for k in lo..=hi.min(count.saturating_sub(1)) {
-                if let Some(e) = tab.row(k) {
-                    tab.selected.insert(e.path.clone());
-                }
-            }
-        } else if ctrl {
-            if !tab.selected.remove(&entry.path) {
-                tab.selected.insert(entry.path.clone());
-            }
-            tab.anchor = Some(i);
-        } else {
-            tab.selected.clear();
-            tab.selected.insert(entry.path.clone());
-            tab.anchor = Some(i);
-        }
-        tab.focus = Some(entry.path);
-    });
-    bump();
-}
-
-/// 橡皮筋框选：选区整体换成 `paths`；按住 Ctrl 时并入原选区。
-pub fn marquee_select(paths: Vec<PathBuf>, add: bool) {
-    with_model(|m| {
-        let tab = m.tab_mut();
-        if !add {
-            tab.selected.clear();
-        }
-        for p in paths {
-            tab.selected.insert(p);
-        }
-        tab.anchor = tab.selected.iter().next().and_then(|p| tab.index_of(p));
-    });
-    bump();
-}
-
-/// 键盘上下移动焦点；`extend` = Shift+方向键扩选。
-pub fn move_focus(delta: i32, extend: bool, page: bool) {
-    with_model(|m| {
-        let step = if page { delta * 10 } else { delta };
-        let tab = m.tab_mut();
-        let count = tab.row_count();
-        if count == 0 {
-            return;
-        }
-        let cur = tab
-            .focus
-            .as_ref()
-            .and_then(|p| tab.index_of(p))
-            .unwrap_or(if step > 0 { 0 } else { count - 1 });
-        let next = (cur as i32 + step).clamp(0, count as i32 - 1) as usize;
-        let Some(entry) = tab.row(next).cloned() else { return };
-        if extend {
-            tab.selected.insert(entry.path.clone());
-        } else {
-            tab.selected.clear();
-            tab.selected.insert(entry.path.clone());
-            tab.anchor = Some(next);
-        }
-        tab.focus = Some(entry.path);
-    });
-    bump();
-}
-
-/// 输入字母时跳到以该字母开头的下一项（资源管理器的 type-ahead）。
-pub fn type_ahead(ch: char) {
-    with_model(|m| {
-        let tab = m.tab_mut();
-        let count = tab.row_count();
-        if count == 0 {
-            return;
-        }
-        let start = tab.focus.as_ref().and_then(|p| tab.index_of(p)).unwrap_or(0);
-        let names: Vec<String> = (0..count).filter_map(|i| tab.row(i).map(|e| e.name.clone())).collect();
-        for off in 1..=count {
-            let i = (start + off) % count;
-            if names[i].to_lowercase().starts_with(&ch.to_lowercase().to_string()) {
-                let p = tab.row(i).map(|e| e.path.clone());
-                if let Some(p) = p {
-                    tab.selected.clear();
-                    tab.selected.insert(p.clone());
-                    tab.focus = Some(p);
-                    tab.anchor = Some(i);
-                }
-                return;
-            }
-        }
-    });
-    bump();
-}
-
-pub fn selected_paths() -> Vec<PathBuf> {
-    peek(|m| {
-        let tab = m.tab();
-        (0..tab.row_count())
-            .filter_map(|i| tab.row(i))
-            .filter(|e| tab.selected.contains(&e.path))
-            .map(|e| e.path.clone())
-            .collect()
-    })
-}
+// ══════════════════════════ 快照：选择与焦点 ════════════════════════
 
 pub fn focus_entry() -> Option<FsEntry> {
     peek(|m| {
-        let tab = m.tab();
+        let tab = tab_for(m);
         let f = tab.focus.as_ref()?;
-        (0..tab.row_count()).filter_map(|i| tab.row(i)).find(|e| &e.path == f).cloned()
+        (0..tab.row_count())
+            .filter_map(|i| tab.row(i))
+            .find(|e| &e.path == f)
+            .cloned()
     })
 }
 
-// ══════════════════════════════ 文件操作 ══════════════════════════════
-
-pub fn begin_rename(row: usize) {
-    let name = peek(|m| m.tab().row(row).map(|e| e.name.clone()));
-    with_model(|m| m.tab_mut().renaming = Some(row));
-    if let Some(n) = name {
-        rename_text().set(n);
-    }
-    // 编辑框只在出现的那一帧抢一次焦点和全选，否则每次重组都会吞掉用户已输入的字符。
-    request_field_focus(Field::Rename);
-    bump();
-}
+// ══════════════════════ 快照：剪贴板与撤销栈 ════════════════════
 
 /// 行内重命名编辑框的内容（一个全局字段，同时只有一行在改名）。
 pub fn rename_text() -> MutableState<String> {
@@ -838,235 +655,8 @@ pub fn rename_text() -> MutableState<String> {
     })
 }
 
-pub fn cancel_rename() {
-    with_model(|m| m.tab_mut().renaming = None);
-    // 编辑框随重组消失，平台焦点不会自动释放，不 blur 的话之后所有快捷键都被输入路由吞掉。
-    compose::input_router::blur();
-    bump();
-}
-
-pub fn commit_rename(row: usize, new_name: String) {
-    let old = with_model(|m| {
-        let tab = m.tab_mut();
-        tab.renaming = None;
-        compose::input_router::blur();
-        let e = tab.row(row).cloned()?;
-        if new_name.is_empty() || new_name == e.name {
-            return None;
-        }
-        Some((e.path, e.name))
-    });
-    let Some((path, prev)) = old else {
-        bump();
-        return;
-    };
-    // Win11 默认隐藏扩展名：编辑框全选后直接敲新名会连扩展名一起替掉，
-    // 这里补回原来的后缀，避免改完变成「未知类型」。点文件（.gitignore）不补。
-    let new_name = match prev.rsplit_once('.') {
-        Some((_, ext)) if !prev.starts_with('.') && !new_name.contains('.') => {
-            format!("{new_name}.{ext}")
-        }
-        _ => new_name,
-    };
-    if new_name == prev {
-        bump();
-        return;
-    }
-    match crate::fs::ops::rename(&path, &new_name) {
-        Ok(to) => {
-            with_model(|m| {
-                m.undo.push(UndoStep::Renames(vec![(path.clone(), to.clone())]));
-                m.redo.clear();
-            });
-            refresh();
-        }
-        Err(e) => toast(&format!("重命名失败：{e}")),
-    }
-    bump();
-}
-
-pub fn copy_selection(cut: bool) {
-    let paths = selected_paths();
-    if paths.is_empty() {
-        return;
-    }
-    with_model(|m| {
-        m.clip = Some((if cut { ClipKind::Cut } else { ClipKind::Copy }, paths.clone()));
-    });
-    // 同步写进系统剪贴板，便于与其它应用互拷（外部只认文本路径列表）。
-    let text = paths
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("\r\n");
-    let _ = compose::platform::services::clipboard::set_text(&text);
-    toast(if cut { "已剪切" } else { "已复制" });
-    bump();
-}
-
 pub fn has_clipboard() -> bool {
     peek(|m| m.clip.is_some())
-}
-
-pub fn paste() {
-    let req = with_model(|m| {
-        let (kind, items) = m.clip.clone()?;
-        let tab = m.tab();
-        if tab.search.is_some() || is_virtual(&tab.path) {
-            return None;
-        }
-        Some(PendingOp {
-            kind,
-            items,
-            dest: tab.path.clone(),
-        })
-    });
-    let Some(op) = req else { return };
-    let conflicts = crate::fs::ops::conflicts(&op.items, &op.dest);
-    if conflicts.is_empty() {
-        run_op(&op, ConflictPolicy::KeepBoth);
-    } else {
-        with_model(|m| m.conflict = Some(ConflictReq { items: conflicts, op }));
-        bump();
-    }
-}
-
-fn run_op(op: &PendingOp, policy: ConflictPolicy) {
-    let id = match op.kind {
-        ClipKind::Copy => crate::fs::ops::start_copy(op.items.clone(), op.dest.clone(), policy),
-        ClipKind::Cut => crate::fs::ops::start_move(op.items.clone(), op.dest.clone(), policy),
-    };
-    with_model(|m| {
-        m.conflict = None;
-        m.progress = Some(Progress {
-            id,
-            done: 0,
-            total: 0,
-            current: String::new(),
-            op: op.clone(),
-        });
-    });
-    bump();
-}
-
-pub fn resolve_conflict(policy: ConflictPolicy) {
-    let op = with_model(|m| m.conflict.take().map(|c| c.op));
-    let Some(op) = op else { return };
-    run_op(&op, policy);
-}
-
-pub fn cancel_conflict() {
-    with_model(|m| m.conflict = None);
-    bump();
-}
-
-pub fn delete_selection(permanent: bool) {
-    let paths = selected_paths();
-    if paths.is_empty() {
-        return;
-    }
-    if permanent {
-        // 永久删除不可撤销，先确认（与资源管理器的 Shift+Delete 一致）。
-        ask_purge(paths);
-        return;
-    }
-    let n = paths.len();
-    let res = crate::fs::ops::delete_to_recycle_bin(&paths);
-    match res {
-        Ok(_) => {
-            toast(&format!("已删除 {n} 项"));
-            refresh();
-        }
-        Err(e) => toast(&format!("删除失败：{e}")),
-    }
-    bump();
-}
-
-pub fn new_folder() {
-    let dir = peek(|m| m.tab().path.clone());
-    if is_virtual(&dir) {
-        return;
-    }
-    match crate::fs::ops::create_folder(&dir, "新建文件夹") {
-        Ok(p) => {
-            with_model(|m| {
-                m.undo.push(UndoStep::Creates(vec![(p.clone(), true)]));
-                m.redo.clear();
-            });
-            refresh();
-            // 新条目要等后台扫描回来才在列表里，这里只登记，由 pump 在结果到位时开启重命名。
-            with_model(|m| {
-                let tab = m.tab_mut();
-                tab.pending_rename = Some(p.clone());
-                tab.focus = Some(p.clone());
-            });
-            bump();
-        }
-        Err(e) => toast(&format!("新建失败：{e}")),
-    }
-}
-
-pub fn new_file(name: &str) {
-    let dir = peek(|m| m.tab().path.clone());
-    if is_virtual(&dir) {
-        return;
-    }
-    match crate::fs::ops::create_file(&dir, name) {
-        Ok(p) => {
-            with_model(|m| {
-                m.undo.push(UndoStep::Creates(vec![(p, false)]));
-                m.redo.clear();
-            });
-            refresh();
-        }
-        Err(e) => toast(&format!("新建失败：{e}")),
-    }
-    bump();
-}
-
-pub fn open_entry(e: &FsEntry) {
-    if e.is_dir {
-        navigate(&e.path);
-    } else if let Err(err) = places::open_in_os(&e.path) {
-        toast(&format!("无法打开：{err}"));
-    }
-}
-
-pub fn open_in_new_tab(e: &FsEntry) {
-    if e.is_dir {
-        new_tab(Some(e.path.clone()));
-    }
-}
-
-fn apply_step(step: &UndoStep, forward: bool) {
-    match step.apply(forward) {
-        Ok(n) => {
-            toast(&format!("{}（{n} 项）", if forward { "已重做" } else { "已撤销" }));
-            refresh();
-        }
-        Err(e) => toast(&format!("{}失败：{e}", if forward { "重做" } else { "撤销" })),
-    }
-    bump();
-}
-
-pub fn undo() {
-    let step = with_model(|m| m.undo.pop());
-    let Some(step) = step else {
-        toast("没有可撤销的操作");
-        return;
-    };
-    with_model(|m| m.redo.push(step.clone()));
-    apply_step(&step, false);
-}
-
-pub fn redo() {
-    let step = with_model(|m| m.redo.pop());
-    let Some(step) = step else {
-        toast("没有可重做的操作");
-        return;
-    };
-    with_model(|m| m.undo.push(step.clone()));
-    apply_step(&step, true);
 }
 
 pub fn can_undo() -> bool {
@@ -1077,342 +667,93 @@ pub fn can_redo() -> bool {
     peek(|m| !m.redo.is_empty())
 }
 
-/// 提示气泡的代次：新提示会让旧定时器失效，避免旧定时器抹掉新提示。
-static TOAST_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// ══════════════════════════════ 窗口（自绘标题栏 + 最大化状态） ══════════════════════════════
 
-pub fn toast(msg: &str) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let generation = TOAST_GEN.fetch_add(1, Relaxed) + 1;
-    with_model(|m| m.toast = Some(msg.to_string()));
-    bump();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(2800));
-        compose::runtime::post_to_main(move || {
-            if TOAST_GEN.load(Relaxed) == generation {
-                with_model(|m| m.toast = None);
-                bump();
-            }
-        });
-    });
+thread_local! {
+    /// 本进程主窗口的 HWND，-1 = 还没查到。
+    #[cfg(windows)]
+    static HWND: Cell<isize> = const { Cell::new(-1) };
+    /// 外壳根节点，帧驱动靠它的实测尺寸发现视口变化（见 `viewport_changed`）。
+    static SHELL_ROOT: RefCell<Option<compose::layout::NodeRef>> = const { RefCell::new(None) };
+    static ROOT_SIZE: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
 }
 
-pub fn dismiss_toast() {
-    TOAST_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    with_model(|m| m.toast = None);
-    bump();
+/// 组合期登记外壳根节点，帧驱动才有东西可比。
+pub fn note_shell_root(id: compose::layout::NodeRef) {
+    SHELL_ROOT.with(|r| *r.borrow_mut() = Some(id));
 }
 
-pub fn toggle_hidden() {
-    with_model(|m| {
-        m.show_hidden = !m.show_hidden;
-        scan::set_show_hidden(m.show_hidden);
-    });
-    refresh();
-}
-
-pub fn toggle_preview() {
-    with_model(|m| m.show_preview = !m.show_preview);
-    bump();
-}
-
-pub fn toggle_dark() {
-    let on = with_model(|m| {
-        m.dark = !m.dark;
-        m.dark
-    });
-    dark_state().set(on);
-    bump();
-}
-
-pub fn toggle_quick_look() {
-    with_model(|m| {
-        if m.quick_look.is_some() {
-            m.quick_look = None;
-            return;
-        }
-        let tab = m.tab();
-        let path = tab
-            .focus
-            .clone()
-            .or_else(|| tab.selected.iter().next().cloned())
-            .or_else(|| tab.row(0).map(|e| e.path.clone()));
-        m.quick_look = path.filter(|p| p.exists());
-    });
-    bump();
-}
-
-pub fn show_props(path: Option<PathBuf>) {
-    with_model(|m| {
-        let tab = m.tab();
-        let target = path
-            .or_else(|| tab.focus.clone())
-            .or_else(|| tab.selected.iter().next().cloned())
-            .unwrap_or_else(|| tab.path.clone());
-        m.props = Some(target);
-    });
-    bump();
-}
-
-/// Esc 逐层退出：浮层 → 地址栏编辑 → 搜索词 → 右键菜单。返回是否消费。
-pub fn escape() -> bool {
-    with_model(|m| {
-        if m.quick_look.is_some() || m.props.is_some() || m.conflict.is_some() {
-            m.quick_look = None;
-            m.props = None;
-            m.conflict = None;
-            return true;
-        }
-        if m.address_edit {
-            m.address_edit = false;
-            return true;
-        }
-        if !m.tab().query.is_empty() {
-            let tab = m.tab_mut();
-            tab.query.clear();
-            tab.search = None;
-            rebuild_in(tab);
-            return true;
-        }
-        false
-    })
-}
-
-pub fn compute_size(path: PathBuf) {
-    scan::start_dir_size(path);
-    toast("正在计算大小…");
-}
-
-// ══════════════════════════════ 后台消息回收 ══════════════════════════════
-
-/// 客户区尺寸相对上一帧是否变了。
-///
-/// 帧驱动跑在任何窗口上下文之外，`viewport_size()` 在那里只会拿到兜底的 800×600，
-/// 所以只能自己问系统。只做「变没变」的判定，不需要 DPI 换算。
+/// 按标题找一次主窗口并缓存；没找到时保持「未查」，下一帧再试（窗口可能还没建好）。
 #[cfg(windows)]
-fn client_size_changed() -> bool {
-    use std::cell::Cell;
-    thread_local! {
-        static HWND: Cell<isize> = const { Cell::new(-1) };
-        static LAST: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
-    }
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetClientRect};
-    let hwnd = HWND.with(|c| {
-        let mut h = c.get();
-        if h < 0 {
+fn our_hwnd() -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    HWND.with(|c| {
+        if c.get() < 0 {
             let mut title: Vec<u16> = "文件管理器"
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            h = unsafe { FindWindowW(std::ptr::null(), title.as_mut_ptr()) } as isize;
-            // 没找到时保持「未查」，下一帧再试：窗口可能还没建好。
+            let h = unsafe { FindWindowW(std::ptr::null(), title.as_mut_ptr()) } as isize;
             if h != 0 {
                 c.set(h);
             }
         }
-        h
-    });
-    if hwnd <= 0 {
-        return false;
-    }
-    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    unsafe { GetClientRect(hwnd as windows_sys::Win32::Foundation::HWND, &mut rc) };
-    let now = (rc.right - rc.left, rc.bottom - rc.top);
-    LAST.with(|c| {
-        let old = c.get();
-        c.set(now);
-        old != now && old != (0, 0)
+        c.get()
     })
 }
 
-#[cfg(not(windows))]
-fn client_size_changed() -> bool {
-    false
+pub fn window_maximized() -> bool {
+    peek(|m| m.maximized)
 }
 
-/// 每帧调用：吸收扫描与操作结果，必要时 bump。
-pub fn pump() {
-    let mut changed = false;
-    for msg in scan::drain() {
-        match msg {
-            ScanMsg::Chunk {
-                token,
-                path,
-                entries,
-                done,
-                error,
-            } => {
-                let hit = with_model(|m| {
-                    let mut touched = false;
-                    for tab in &mut m.tabs {
-                        if tab.token != token || tab.path != path {
-                            continue;
-                        }
-                        tab.entries.extend(entries.iter().cloned());
-                        rebuild_in(tab);
-                        if let Some(p) = tab.pending_rename.clone() {
-                            if let Some(i) = tab.index_of(&p) {
-                                let name = tab.row(i).map(|e| e.name.clone());
-                                tab.renaming = Some(i);
-                                tab.pending_rename = None;
-                                request_field_focus(Field::Rename);
-                                // 编辑框要有初始名字（begin_rename 才会写），新建路径走的是这里。
-                                if let Some(n) = name {
-                                    rename_text().set(n);
-                                }
-                            }
-                        }
-                        if done {
-                            tab.loading = false;
-                            tab.error = error.clone();
-                            // 焦点落在第一项，键盘导航与预览面板有初始目标。
-                            if tab.focus.is_none() {
-                                tab.focus = tab.row(0).map(|e| e.path.clone());
-                            }
-                        }
-                        touched = true;
-                    }
-                    touched
-                });
-                if hit {
-                    changed = true;
-                }
-            }
-            ScanMsg::DirSize { path, size } => {
-                with_model(|m| {
-                    for tab in &mut m.tabs {
-                        if let Some(e) = tab.entries.iter_mut().find(|e| e.path == path) {
-                            e.size = size;
-                            e.size_known = true;
-                        }
-                    }
-                });
-                changed = true;
-            }
-            ScanMsg::Search {
-                token,
-                hits,
-                done,
-                scanned,
-            } => {
-                with_model(|m| {
-                    // 按 token 找归属标签页：切到别的标签页后，后台搜索仍应继续累积结果。
-                    for tab in &mut m.tabs {
-                        if let Some(s) = tab.search.as_mut() {
-                            if s.token == token {
-                                s.hits.extend(hits.iter().cloned());
-                                s.scanned = scanned;
-                                s.done = done;
-                                changed = true;
-                            }
-                        }
-                    }
-                });
-            }
-        }
+/// 无边框窗口在 Win11 上默认是直角，显式要一次圆角，观感和带系统标题栏时一致。
+#[cfg(windows)]
+pub fn apply_window_style() {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+    };
+    let hwnd = our_hwnd();
+    if hwnd <= 0 {
+        return;
     }
-    if changed {
-        // 增量到达时保持可见行同步（未排序，结束后整体排序）。
-        with_model(|m| {
-            for tab in &mut m.tabs {
-                if tab.loading {
-                    rebuild_in(tab);
-                }
-            }
-        });
-    }
+    const DWMWCP_ROUND: i32 = 2;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd as windows_sys::Win32::Foundation::HWND,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &DWMWCP_ROUND as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+}
 
-    for msg in crate::fs::ops::drain() {
-        match msg {
-            OpMsg::Progress {
-                id,
-                done_bytes,
-                total_bytes,
-                current,
-            } => with_model(|m| {
-                if let Some(p) = m.progress.as_mut() {
-                    if p.id == id {
-                        p.done = done_bytes;
-                        p.total = total_bytes;
-                        p.current = current;
-                        changed = true;
-                    }
-                }
-            }),
-            OpMsg::Finished { id, ok, errors } => {
-                let op = with_model(|m| {
-                    let op = m.progress.as_ref().filter(|p| p.id == id).map(|p| p.op.clone());
-                    if op.is_some() {
-                        m.progress = None;
-                    }
-                    op
-                });
-                let Some(op) = op else { continue };
-                let step = match op.kind {
-                    ClipKind::Copy => UndoStep::Copies(
-                        op.items
-                            .iter()
-                            .map(|p| {
-                                (
-                                    p.clone(),
-                                    op.dest.join(p.file_name().unwrap_or_default()),
-                                )
-                            })
-                            .collect(),
-                    ),
-                    ClipKind::Cut => UndoStep::Moves(
-                        op.items
-                            .iter()
-                            .map(|p| {
-                                (
-                                    p.clone(),
-                                    op.dest.join(p.file_name().unwrap_or_default()),
-                                )
-                            })
-                            .collect(),
-                    ),
-                };
-                let msg = if errors.is_empty() {
-                    format!("完成 {ok} 项")
-                } else {
-                    format!("完成 {ok} 项，{} 项失败：{}", errors.len(), errors[0])
-                };
-                with_model(|m| {
-                    m.undo.push(step);
-                    m.redo.clear();
-                });
-                // 走 toast() 而不是直接改字段：只有它会排定时器，否则横幅永不消失。
-                toast(&msg);
-                refresh();
-                changed = true;
-            }
-        }
+#[cfg(not(windows))]
+pub fn apply_window_style() {}
+
+// ═══════════════════ 视图侧缓存（store 每帧调用）═══════════════════
+
+/// 外壳根节点的尺寸（= 上一轮布局真正用到的视口）相对上一次是否变了。
+///
+/// 帧驱动跑在任何窗口上下文之外，`viewport_size()` 在那里只会拿到兜底的 800×600，
+/// 所以得自己查。问系统要写平台专属代码，问引擎不用：节点表是全局的，根节点的宽高
+/// 正是布局的结果，三个桌面平台读法一样。代价是慢一帧——这一帧先按新尺寸排好版，
+/// 下一帧的驱动才发现「该重组了」。
+///
+/// 退化尺寸（最小化时是 0）直接跳过：这一刻没有可看的画面，硬重组还会把视口宽度
+/// 算成负数的分支带进组合期。
+pub(crate) fn viewport_changed() -> bool {
+    let Some(id) = SHELL_ROOT.with(|r| r.borrow().clone()) else {
+        return false;
+    };
+    let (_x, _y, w, h) = compose::layout::node_abs_rect(id);
+    if w <= 0.0 || h <= 0.0 {
+        return false;
     }
-    if sync_search() {
-        changed = true;
-    }
-    // 地址栏文本：非编辑态以模型为准（导航后把路径回填到输入框状态）。
-    let (editing, model_addr) = peek(|m| (m.address_edit, m.address_text.clone()));
-    if !editing {
-        let st = address_state();
-        if st.read_clone() != model_addr {
-            st.set(model_addr);
-        }
-    }
-    sync_preview_meta();
-    // 改窗口尺寸只会触发重排、不会触发重组：面包屑折叠、列宽这类「组合期按视口算出来
-    // 的分支」会停在旧尺寸上（表现为面包屑压到搜索框底下）。
-    // 必须走 post_to_main：帧驱动里的 bump 会在「视口还没更新」的这一刻就被排空重组，
-    // 读到的还是上一帧的尺寸；主线程任务在 render_inner 里、视口注入之后才执行。
-    if client_size_changed() {
-        compose::runtime::post_to_main(bump);
-    }
-    if changed {
-        bump();
-    }
-    if peek(|m| m.tab().loading || m.tab().search.as_ref().is_some_and(|s| !s.done)) {
-        compose::async_rt::wake_main();
-    }
+    ROOT_SIZE.with(|c| {
+        let old = c.get();
+        c.set((w, h));
+        old.0 > 0.0 && old != (w, h)
+    })
 }
 
 // ══════════════════════════ UI 只读快照 ══════════════════════════
@@ -1441,12 +782,12 @@ pub fn preview_meta() -> Option<PreviewMeta> {
 }
 
 /// 焦点项变了就刷新预览内容；文本只读一次，不会每帧重复打开文件。
-fn sync_preview_meta() {
+pub(crate) fn sync_preview() {
     let want = peek(|m| {
         if !m.show_preview {
             return None;
         }
-        let path = m.tab().focus.clone()?;
+        let path = tab_for(m).focus.clone()?;
         if places::is_virtual(&path) {
             return None;
         }
@@ -1461,7 +802,7 @@ fn sync_preview_meta() {
         PREVIEW_META.with(|p| *p.borrow_mut() = None);
         return;
     };
-    let entry = peek(|m| m.tab().entries.iter().find(|e| e.path == path).cloned());
+    let entry = peek_tab(|t| t.entries.iter().find(|e| e.path == path).cloned());
     let Some(e) = entry else {
         PREVIEW_META.with(|p| *p.borrow_mut() = None);
         return;
@@ -1509,43 +850,6 @@ fn read_snippet(path: &Path) -> String {
     }
 }
 
-/// Ctrl+A 全选 / Ctrl+I 反向选择（按当前视图顺序，同时把锚点放到首行）。
-pub fn select_all() {
-    let paths = peek(|m| {
-        let tab = m.tab();
-        tab.view
-            .iter()
-            .filter_map(|&i| tab.entries.get(i))
-            .map(|e| e.path.clone())
-            .collect::<Vec<_>>()
-    });
-    with_model(|m| {
-        let tab = m.tab_mut();
-        tab.selected.clear();
-        tab.anchor = tab.view.first().copied();
-        tab.selected.extend(paths);
-    });
-    bump();
-}
-
-pub fn invert_selection() {
-    let flipped = peek(|m| {
-        let tab = m.tab();
-        tab.view
-            .iter()
-            .filter_map(|&i| tab.entries.get(i))
-            .filter(|e| !tab.is_selected(&e.path))
-            .map(|e| e.path.clone())
-            .collect::<Vec<_>>()
-    });
-    with_model(|m| {
-        let tab = m.tab_mut();
-        tab.selected.clear();
-        tab.selected.extend(flipped);
-    });
-    bump();
-}
-
 /// 属性对话框的数据快照（组合期一次算完，绘制只读缓存）。
 #[derive(Clone, Debug)]
 pub struct Props {
@@ -1557,6 +861,8 @@ pub struct Props {
     pub modified: String,
     pub accessed: String,
     pub attrs: String,
+    pub owner: String,
+    pub permissions: String,
     pub size_text: String,
     pub size_bytes: u64,
     pub is_dir: bool,
@@ -1564,11 +870,6 @@ pub struct Props {
     pub free_text: String,
     pub total_text: String,
     pub total_bytes: u64,
-}
-
-pub fn close_props() {
-    with_model(|m| m.props = None);
-    bump();
 }
 
 pub fn props_snapshot() -> Option<Props> {
@@ -1589,10 +890,12 @@ pub fn props_snapshot() -> Option<Props> {
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let is_dir = md.is_dir();
-    let mut attrs = Vec::new();
+    let mut attrs: Vec<&str> = Vec::new();
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+        };
         let w: Vec<u16> = path
             .to_string_lossy()
             .encode_utf16()
@@ -1600,13 +903,37 @@ pub fn props_snapshot() -> Option<Props> {
             .collect();
         let a = unsafe { GetFileAttributesW(w.as_ptr()) };
         if a != INVALID_FILE_ATTRIBUTES {
-            if a & 0x1 != 0 { attrs.push("只读") }
-            if a & 0x2 != 0 { attrs.push("隐藏") }
-            if a & 0x4 != 0 { attrs.push("系统") }
-            if a & 0x20 != 0 { attrs.push("存档") }
-            if a & 0x100 != 0 { attrs.push("临时文件") }
-            if a & 0x400 != 0 { attrs.push("压缩") }
-            if a & 0x800 != 0 { attrs.push("加密") }
+            if a & 0x1 != 0 {
+                attrs.push("只读")
+            }
+            if a & 0x2 != 0 {
+                attrs.push("隐藏")
+            }
+            if a & 0x4 != 0 {
+                attrs.push("系统")
+            }
+            if a & 0x20 != 0 {
+                attrs.push("存档")
+            }
+            if a & 0x100 != 0 {
+                attrs.push("临时文件")
+            }
+            if a & 0x400 != 0 {
+                attrs.push("压缩")
+            }
+            if a & 0x800 != 0 {
+                attrs.push("加密")
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // POSIX 没有「系统 / 存档」这套位，能对得上话的只有写权限和点号开头的隐藏约定。
+        if md.permissions().readonly() {
+            attrs.push("只读")
+        }
+        if name.starts_with('.') {
+            attrs.push("隐藏")
         }
     }
     let (files, bytes) = if is_dir {
@@ -1627,7 +954,13 @@ pub fn props_snapshot() -> Option<Props> {
         created: crate::fs::format::format_mtime_full(time(md.created())),
         modified: crate::fs::format::format_mtime_full(time(md.modified())),
         accessed: crate::fs::format::format_mtime_full(time(md.accessed())),
-        attrs: if attrs.is_empty() { "常规".to_string() } else { attrs.join("、") },
+        attrs: if attrs.is_empty() {
+            "常规".to_string()
+        } else {
+            attrs.join("、")
+        },
+        owner: crate::fs::entry::owner_of(&path, &md),
+        permissions: crate::fs::entry::permissions_of(&md),
         size_text: crate::fs::format::human_size(bytes, false),
         size_bytes: bytes,
         is_dir,
@@ -1644,7 +977,9 @@ fn count_tree(path: &Path, cap: usize) -> (usize, u64) {
     let mut stack = vec![path.to_path_buf()];
     let (mut n, mut bytes) = (0usize, 0u64);
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for de in rd.flatten() {
             if n >= cap {
                 return (n, bytes);
@@ -1661,66 +996,18 @@ fn count_tree(path: &Path, cap: usize) -> (usize, u64) {
     (n, bytes)
 }
 
-/// Shift+Delete 的「永久删除」确认。
-pub fn ask_purge(paths: Vec<PathBuf>) {
-    with_model(|m| {
-        m.purge = Some(paths);
-        m.quick_look = None;
-    });
-    bump();
-}
-
 pub fn purge_request() -> Option<Vec<PathBuf>> {
     peek(|m| m.purge.clone())
 }
 
-pub fn answer_purge(confirmed: bool) {
-    let paths = with_model(|m| {
-        let p = m.purge.take();
-        if confirmed { p } else { None }
-    });
-    if let Some(paths) = paths {
-        purge_now(&paths);
-    }
-    bump();
-}
-
-/// 真的删掉（不走回收站）：确认对话框点「删除」后调用。
-fn purge_now(paths: &[PathBuf]) {
-    let n = paths.len();
-    match crate::fs::ops::delete_forever(paths) {
-        Ok(done) => {
-            toast(&format!("已永久删除 {done}/{} 项", n));
-            refresh();
-        }
-        Err(e) => toast(&format!("删除失败：{e}")),
-    }
-}
-
 /// 冲突对话框里待决的条目（源路径 → 目标路径）。
 pub fn conflict_entries() -> Vec<(PathBuf, PathBuf)> {
-    peek(|m| m.conflict.as_ref().map(|c| c.items.clone()).unwrap_or_default())
-}
-
-/// Enter / Alt+↓：进入目录，或用系统关联程序打开焦点项。
-pub fn open_focused() {
-    if let Some(e) = focus_entry() {
-        open_entry(&e);
-    }
-}
-
-pub fn open_entry_or_focus() {
-    open_focused();
-}
-
-/// Home / End：焦点直接落到首/末行。
-pub fn jump_focus(i: usize) {
-    select_row(i, false, false);
-}
-
-/// Ctrl+0：回到详细信息视图。
-pub fn zoom_reset() {
-    set_view_mode(ViewMode::Details);
+    peek(|m| {
+        m.conflict
+            .as_ref()
+            .map(|c| c.items.clone())
+            .unwrap_or_default()
+    })
 }
 
 /// 标签页图标：主页 / 此电脑 / 快速访问里的已知文件夹 / 普通目录。
@@ -1734,8 +1021,9 @@ pub fn tab_glyph(i: usize) -> crate::fs::entry::Glyph {
                 Glyph::Home
             } else if is_this_pc(&p) {
                 Glyph::Drive
-            } else if let Some((kf, _)) =
-                places::quick_access().into_iter().find(|(_, q)| places::same_path(q, &p))
+            } else if let Some((kf, _)) = places::quick_access()
+                .into_iter()
+                .find(|(_, q)| places::same_path(q, &p))
             {
                 kf.glyph()
             } else if p.is_dir() {
@@ -1750,29 +1038,15 @@ pub fn tab_glyph(i: usize) -> crate::fs::entry::Glyph {
 /// 「向上」按钮是否可用（虚拟页没有父目录）。
 pub fn can_up() -> bool {
     peek(|m| {
-        let p = m.tab().path.clone();
+        let p = tab_for(m).path.clone();
         !is_home(&p) && !is_this_pc(&p) && places::parent_dir(&p).is_some()
     })
-}
-
-/// F2：重命名焦点行（没有焦点就第一项）。
-pub fn rename_focused() {
-    let row = peek(|m| {
-        let tab = m.tab();
-        match tab.focus.clone() {
-            Some(f) => tab.index_of(&f),
-            None => (!tab.view.is_empty()).then_some(0),
-        }
-    });
-    if let Some(r) = row {
-        begin_rename(r);
-    }
 }
 
 /// 状态栏左侧：项目数 / 搜索结果 / 加载与错误提示。
 pub fn status_text() -> String {
     peek(|m| {
-        let tab = m.tab();
+        let tab = tab_for(m);
         if let Some(s) = &tab.search {
             // 说明搜索范围，否则用户会以为结果只来自当前这一层。
             let scope = s
@@ -1787,7 +1061,11 @@ pub fn status_text() -> String {
                 if s.done { "" } else { "，正在搜索…" }
             );
         }
-        let total = tab.entries.iter().filter(|e| !e.hidden || m.show_hidden).count();
+        let total = tab
+            .entries
+            .iter()
+            .filter(|e| !e.hidden || m.show_hidden)
+            .count();
         let shown = tab.row_count();
         let mut text = if shown == total {
             format!("{total} 个项目")
@@ -1808,7 +1086,7 @@ pub fn status_text() -> String {
 /// 状态栏右侧：选区摘要。
 pub fn selection_text() -> String {
     peek(|m| {
-        let tab = m.tab();
+        let tab = tab_for(m);
         let n = tab.selected.len();
         if n == 0 {
             return String::new();
@@ -1816,17 +1094,33 @@ pub fn selection_text() -> String {
         if n == 1 {
             let p = tab.selected.iter().next().cloned().unwrap_or_default();
             // 用列表里的显示名（虚拟条目「桌面」而不是路径尾的 "Desktop"）。
-            let name = tab
-                .entries
-                .iter()
-                .find(|e| e.path == p)
-                .map(|e| e.name.clone())
-                .unwrap_or_else(|| {
-                    p.file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| p.to_string_lossy().into_owned())
-                });
-            return format!("{name} 已选中");
+            let entry = tab.entries.iter().find(|e| e.path == p);
+            let name = entry.map(|e| e.name.clone()).unwrap_or_else(|| {
+                p.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            });
+            let mut parts = vec![format!("{name} 已选中")];
+            // 全部取扫描时缓存的条目数据：状态栏每次重组都不再额外 stat 磁盘。
+            let size = entry
+                .filter(|e| e.size_known)
+                .map(|e| crate::fs::format::human_size(e.size, false))
+                .unwrap_or_default();
+            if !size.is_empty() {
+                parts.push(size);
+            }
+            let created = entry
+                .filter(|e| e.created_ms > 0)
+                .map(|e| crate::fs::format::format_mtime(e.created_ms))
+                .unwrap_or_default();
+            if !created.is_empty() {
+                parts.push(format!("创建 {created}"));
+            }
+            let owner = entry.map(|e| e.owner.clone()).unwrap_or_default();
+            if !owner.is_empty() {
+                parts.push(format!("所有者 {owner}"));
+            }
+            return parts.join(" · ");
         }
         let bytes: u64 = tab
             .selected
@@ -1847,7 +1141,7 @@ pub fn selection_text() -> String {
 /// 当前目录剩余空间（状态栏右下角，与资源管理器一致）。
 pub fn space_text() -> String {
     peek(|m| {
-        let p = m.tab().path.clone();
+        let p = tab_for(m).path.clone();
         if is_virtual(&p) {
             return String::new();
         }
@@ -1870,86 +1164,135 @@ pub fn active_index() -> usize {
     peek(|m| m.active.min(m.tabs.len().saturating_sub(1)))
 }
 
+/// 当前标签页的稳定 id（视图层按它隔离滚动位置等临时现场）。
+pub fn active_tab_id() -> u64 {
+    peek_tab(|t| t.id)
+}
+
 pub fn tab_title(i: usize) -> String {
     peek(|m| m.tabs.get(i).map(Tab::title).unwrap_or_default())
 }
 
+pub fn tab_id(i: usize) -> Option<u64> {
+    peek(|m| m.tabs.get(i).map(|t| t.id))
+}
+
 pub fn current_path() -> PathBuf {
-    peek(|m| m.tab().path.clone())
+    peek_tab(|t| t.path.clone())
 }
 
 pub fn row_count() -> usize {
-    peek(|m| m.tab().row_count())
+    peek_tab(|t| t.row_count())
 }
 
 pub fn row_entry(i: usize) -> Option<FsEntry> {
-    peek(|m| m.tab().row(i).cloned())
+    peek_tab(|t| t.row(i).cloned())
 }
 
 pub fn row_is_selected(i: usize) -> bool {
-    peek(|m| m.tab().row(i).is_some_and(|e| m.tab().is_selected(&e.path)))
+    peek_tab(|t| t.row(i).is_some_and(|e| t.is_selected(&e.path)))
 }
 
 pub fn row_is_focused(i: usize) -> bool {
-    peek(|m| m.tab().row(i).is_some_and(|e| m.tab().focus.as_ref() == Some(&e.path)))
+    peek_tab(|t| t.row(i).is_some_and(|e| t.focus.as_ref() == Some(&e.path)))
 }
 
 /// 路径 → 可见行下标。
-pub fn row_of(p: &Path) -> Option<usize> {    peek(|m| m.tab().index_of(p))
+pub fn row_of(p: &Path) -> Option<usize> {
+    peek_tab(|t| t.index_of(p))
 }
 
 /// 焦点行下标（无焦点时 0，供键盘导航与菜单兜底）。
 pub fn focus_row_index() -> usize {
     peek(|m| {
-        let tab = m.tab();
-        tab.focus.as_ref().and_then(|p| tab.index_of(p)).unwrap_or(0)
+        let tab = tab_for(m);
+        tab.focus
+            .as_ref()
+            .and_then(|p| tab.index_of(p))
+            .unwrap_or(0)
     })
 }
 
 pub fn rename_row() -> Option<usize> {
-    peek(|m| m.tab().renaming)
+    peek_tab(|t| t.renaming)
 }
 
 pub fn selected_count() -> usize {
-    peek(|m| m.tab().selected.len())
+    peek_tab(|t| t.selected.len())
+}
+
+/// 当前选中的路径（按可见行顺序），供“打开方式”等批量动作使用。
+pub fn selected_paths() -> Vec<PathBuf> {
+    peek_tab(|t| {
+        (0..t.row_count())
+            .filter_map(|i| t.row(i))
+            .filter(|e| t.selected.contains(&e.path))
+            .map(|e| e.path.clone())
+            .collect()
+    })
+}
+
+/// 打开方式对话框的只读快照。
+pub fn open_with_snapshot() -> Option<OpenWithReq> {
+    peek(|m| m.open_with.clone())
+}
+
+/// 右键菜单的只读快照。
+pub fn menu_snapshot() -> MenuState {
+    peek(|m| m.menu.clone())
 }
 
 pub fn view_mode() -> ViewMode {
-    peek(|m| m.tab().view_mode)
+    peek_tab(|t| t.view_mode)
+}
+
+/// 侧栏导航树：某节点在当前标签页里是否展开（每个标签页各自一套，互不共用）。
+pub fn tree_is_expanded(p: &Path) -> bool {
+    peek_tab(|t| t.tree_expanded.contains(p))
 }
 
 pub fn sort_spec() -> SortSpec {
-    peek(|m| m.tab().sort)
+    peek_tab(|t| t.sort)
 }
 
 pub fn query() -> String {
-    peek(|m| m.tab().query.clone())
+    peek_tab(|t| t.query.clone())
 }
 
 pub fn is_loading() -> bool {
-    peek(|m| m.tab().loading)
+    peek_tab(|t| t.loading)
 }
 
 pub fn error_text() -> Option<String> {
-    peek(|m| m.tab().error.clone())
+    peek_tab(|t| t.error.clone())
 }
 
 pub fn can_back() -> bool {
-    peek(|m| !m.tab().back.is_empty())
+    peek_tab(|t| !t.back.is_empty())
 }
 
 pub fn can_forward() -> bool {
-    peek(|m| !m.tab().forward.is_empty())
+    peek_tab(|t| !t.forward.is_empty())
+}
+
+/// 后退历史（最近访问的在前）。
+pub fn back_paths() -> Vec<PathBuf> {
+    peek_tab(|t| t.back.iter().rev().cloned().collect())
+}
+
+/// 前进历史（最近访问的在前）。
+pub fn forward_paths() -> Vec<PathBuf> {
+    peek_tab(|t| t.forward.clone())
 }
 
 /// 当前列表是否来自递归搜索结果（而非目录内容）。
 pub fn in_search() -> bool {
-    peek(|m| m.tab().search.is_some())
+    peek_tab(|t| t.search.is_some())
 }
 
 /// 递归搜索仍在后台跑。
 pub fn search_running() -> bool {
-    peek(|m| m.tab().search.as_ref().is_some_and(|s| !s.done))
+    peek_tab(|t| t.search.as_ref().is_some_and(|s| !s.done))
 }
 
 pub fn is_dark() -> bool {
@@ -1972,13 +1315,49 @@ pub fn quick_look_path() -> Option<PathBuf> {
     peek(|m| m.quick_look.clone())
 }
 
+/// 最近访问路径（最新在前，最多 12 条）。
+pub fn recent_paths() -> Vec<PathBuf> {
+    peek(|m| m.recent.clone())
+}
+
 pub fn props_path() -> Option<PathBuf> {
     peek(|m| m.props.clone())
 }
 
 /// 传输进度快照：`(已完成字节, 总字节, 当前文件)`。
 pub fn progress_snapshot() -> Option<(u64, u64, String)> {
-    peek(|m| m.progress.as_ref().map(|p| (p.done, p.total, p.current.clone())))
+    peek(|m| {
+        m.progress
+            .as_ref()
+            .map(|p| (p.done, p.total, p.current.clone()))
+    })
+}
+
+/// 是否有模态浮层打开：raw 输入层用它阻止按键穿透到背后的列表。
+/// 右键菜单是视图侧状态，由调用方另外与 `menu::is_open()` 合并。
+pub fn modal_open() -> bool {
+    peek(|m| {
+        m.quick_look.is_some()
+            || m.props.is_some()
+            || m.open_with.is_some()
+            || m.conflict.is_some()
+            || m.purge.is_some()
+    })
+}
+
+/// Esc 这一层有没有东西可退：视图用它决定要不要吃掉按键，改状态仍归归约。
+pub fn can_escape() -> bool {
+    peek(|m| {
+        m.quick_look.is_some()
+            || m.props.is_some()
+            || m.open_with.is_some()
+            || m.conflict.is_some()
+            || m.purge.is_some()
+            || m.address_edit
+            || tab_for(m).renaming.is_some()
+            || !tab_for(m).query.is_empty()
+            || tab_for(m).search.is_some()
+    })
 }
 
 pub fn address_edit() -> bool {
@@ -1989,48 +1368,10 @@ pub fn address_text() -> String {
     peek(|m| m.address_text.clone())
 }
 
-/// 地址栏文本：编辑中读输入框状态，否则读模型里缓存的路径。
-pub fn address_shown() -> String {
-    if peek(|m| m.address_edit) {
-        address_state().read_clone()
-    } else {
-        address_text()
-    }
-}
-
-pub fn begin_address_edit() {
-    let path = peek(|m| m.tab().path.to_string_lossy().into_owned());
-    with_model(|m| {
-        m.address_edit = true;
-        m.address_text = path.clone();
-    });
-    let st = address_state();
-    st.set(path);
-    SEARCH_LAST.with(|c| *c.borrow_mut() = st.read_clone());
-    request_field_focus(Field::Address);
-    bump();
-}
-
-pub fn end_address_edit(apply: bool) {
-    let raw = address_shown();
-    with_model(|m| m.address_edit = false);
-    compose::input_router::blur();
-    if apply {
-        if let Some(p) = places::parse_address(&raw) {
-            navigate(&p);
-            return;
-        }
-        toast("路径无法解析");
-    } else {
-        address_state().set(address_text());
-    }
-    bump();
-}
-
 /// 属性面板/预览用：某路径的条目信息（虚拟页条目也能取到）。
 pub fn entry_at(path: &Path) -> Option<FsEntry> {
     peek(|m| {
-        let tab = m.tab();
+        let tab = tab_for(m);
         tab.entries.iter().find(|e| e.path == path).cloned()
     })
 }
@@ -2044,17 +1385,5 @@ pub fn is_cut(path: &Path) -> bool {
 }
 
 pub fn row_is_selected_path(path: &Path) -> bool {
-    peek(|m| m.tab().is_selected(path))
-}
-
-/// 只选中这一项（右键菜单前的常规预处理）。
-pub fn select_row_only(path: &Path) {
-    with_model(|m| {
-        let tab = m.tab_mut();
-        tab.selected.clear();
-        tab.selected.insert(path.to_path_buf());
-        tab.focus = Some(path.to_path_buf());
-        tab.anchor = tab.index_of(path);
-    });
-    bump();
+    peek_tab(|t| t.is_selected(path))
 }

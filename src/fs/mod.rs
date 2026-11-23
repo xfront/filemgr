@@ -2,6 +2,7 @@
 
 pub mod entry;
 pub mod format;
+pub mod open_with;
 pub mod ops;
 pub mod places;
 pub mod scan;

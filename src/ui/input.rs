@@ -3,41 +3,73 @@
 //! 引擎的 `NavKey` 不带修饰键，文本框也会吃掉方向键，所以统一在 `raw_input` 层拦截：
 //! 这里返回 `true` 表示已消费，`false` 才继续走默认路由（文本输入 / 滚动）。
 
+use compose::layout::viewport_size;
 use compose::raw_input::{RawEvent, install};
 use compose::render::current_window;
 
+use crate::mvi::{Intent, dispatch};
 use crate::state;
 use crate::ui::{menu, theme};
 
 /// 当前按住的修饰键 `(Ctrl, Shift, Alt)`。
 ///
-/// 点击回调拿不到修饰键（引擎的点击模型不带 modifier），列表的多选语义靠
-/// 查询系统异步键盘状态实现，和 Win11 一致：按下才算，松开即失效。
+/// 点击回调拿不到修饰键（引擎的点击模型不带 modifier），而列表的多选语义是「按下 Ctrl
+/// 再点」，取值时刻在鼠标事件里，所以读引擎的实时修饰键状态：三个桌面平台同源（winit 的
+/// `ModifiersChanged`），不必像 Windows 那样去问系统。
+///
+/// macOS 上承担这个语义的是 Command（Ctrl 反而没人用），所以那边把 Command 算进 Ctrl。
 pub fn mods() -> (bool, bool, bool) {
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        const VK_SHIFT: i32 = 0x10;
-        const VK_CONTROL: i32 = 0x11;
-        const VK_MENU: i32 = 0x12;
-        // 高位为 1 表示此刻按下（i16 负数），符合「按住 Ctrl 再点」的判定。
-        let down = |vk: i32| GetAsyncKeyState(vk) < 0;
-        (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU))
-    }
-    #[cfg(not(windows))]
-    {
-        (false, false, false)
-    }
+    let m = compose::raw_input::modifiers();
+    (
+        m.ctrl || (cfg!(target_os = "macos") && m.meta),
+        m.shift,
+        m.alt,
+    )
 }
 
 /// 每次重组都可调用：同窗口重复登记会覆盖旧处理器。
 pub fn install_shortcuts() {
-    let Some(handle) = current_window() else { return };
+    let Some(handle) = current_window() else {
+        return;
+    };
     install(handle, |ev, w, _h| on_event(ev, w));
 }
 
 fn on_event(ev: &RawEvent, win_w: f32) -> bool {
-    // 鼠标三事件先给标签页拖拽，再给列表的橡皮筋框选判定。
+    // 模态浮层/菜单打开时，键盘一律不穿透到背后的列表；鼠标仍交给浮层自己的命中链。
+    if state::modal_open() || menu::is_open() {
+        let RawEvent::Key(k) = ev else { return false };
+        if !k.press {
+            return false;
+        }
+        if k.key == "Escape" {
+            if menu::is_open() {
+                return menu::escape();
+            }
+            dispatch(Intent::Escape);
+            return true;
+        }
+        // 对话框里的搜索框等控件仍需要正常输入；Esc 已在上面单独处理。
+        if state::modal_open() && compose_material::widgets::InputFocused() {
+            return false;
+        }
+        return true;
+    }
+
+    // 鼠标三事件先看地址栏是否失焦，再给标签页拖拽和列表的橡皮筋框选判定。
+    match ev {
+        RawEvent::Press { x, y, .. } => {
+            let (vw, _) = viewport_size();
+            let scale = if vw > 0.0 { win_w / vw } else { 1.0 };
+            if state::address_edit() && !super::shell::address_hit(*x / scale, *y / scale) {
+                dispatch(Intent::EndAddress {
+                    apply: false,
+                    text: state::address_text(),
+                });
+            }
+        }
+        _ => {}
+    }
     match ev {
         RawEvent::Press { .. } | RawEvent::Move { .. } | RawEvent::Release { .. } => {
             if super::shell::tab_mouse(ev, win_w) {
@@ -52,23 +84,27 @@ fn on_event(ev: &RawEvent, win_w: f32) -> bool {
         return false;
     }
     let key = k.key.as_str();
-    let ctrl = k.ctrl;
-    let shift = k.shift;
-    let alt = k.alt;
+    let (ctrl, shift, alt) = mods();
     let field_focus = compose_material::widgets::InputFocused();
 
     // 文本框里：只处理「取消编辑」级别的键，其余交回输入路由。
     if field_focus {
         if key == "Escape" {
             if state::rename_row().is_some() {
-                state::cancel_rename();
+                dispatch(Intent::CancelRename);
                 return true;
             }
             if state::address_edit() {
-                state::end_address_edit(false);
+                dispatch(Intent::EndAddress {
+                    apply: false,
+                    text: state::address_text(),
+                });
                 return true;
             }
-            return false;
+            // 剩下唯一能聚焦的就是搜索框：Esc = 清空搜索（Win11 行为），
+            // 有递归搜索在跑也一并取消。
+            dispatch(Intent::Escape);
+            return true;
         }
         return ctrl && handle_editing_shortcuts(key, shift);
     }
@@ -80,23 +116,23 @@ fn on_event(ev: &RawEvent, win_w: f32) -> bool {
                 true
             }
             2 => {
-                state::begin_rename(state::focus_row_index());
+                dispatch(Intent::RenameFocused);
                 true
             }
             3 => {
-                state::search_recursive(state::query());
+                dispatch(Intent::SearchRecursive(state::query()));
                 true
             }
             5 => {
-                state::refresh();
+                dispatch(Intent::Refresh);
                 true
             }
             6 => {
-                state::toggle_hidden();
+                dispatch(Intent::ToggleHidden);
                 true
             }
             9 => {
-                state::show_props(None);
+                dispatch(Intent::Properties(None));
                 true
             }
             _ => false,
@@ -106,75 +142,75 @@ fn on_event(ev: &RawEvent, win_w: f32) -> bool {
     if ctrl {
         return match key.to_ascii_lowercase().as_str() {
             "n" if shift => {
-                state::new_tab(None);
+                dispatch(Intent::NewFolder);
                 true
             }
             "t" => {
-                state::new_tab(None);
+                dispatch(Intent::NewTab(None));
                 true
             }
             "w" => {
-                state::close_tab(state::active_index());
+                dispatch(Intent::CloseTab(state::active_index()));
                 true
             }
             "l" | "d" if !alt => {
-                state::begin_address_edit();
+                dispatch(Intent::BeginAddress);
                 true
             }
             "c" => {
-                state::copy_selection(false);
+                dispatch(Intent::CopySelection { cut: false });
                 true
             }
             "x" => {
-                state::copy_selection(true);
+                dispatch(Intent::CopySelection { cut: true });
                 true
             }
             "v" => {
-                state::paste();
+                dispatch(Intent::Paste);
                 true
             }
             "z" if shift => {
-                state::redo();
+                dispatch(Intent::Redo);
                 true
             }
             "z" => {
-                state::undo();
+                dispatch(Intent::Undo);
                 true
             }
             "y" => {
-                state::redo();
+                dispatch(Intent::Redo);
                 true
             }
             "a" => {
-                state::select_all();
+                dispatch(Intent::SelectAll);
                 true
             }
             "i" => {
-                state::invert_selection();
+                dispatch(Intent::InvertSelection);
                 true
             }
             "r" => {
-                state::refresh();
+                dispatch(Intent::Refresh);
                 true
             }
             "p" => {
-                state::toggle_preview();
+                dispatch(Intent::TogglePreview);
                 true
             }
             "e" => {
-                state::toggle_dark();
+                dispatch(Intent::ToggleDark);
                 true
             }
             "f" => {
-                state::begin_address_edit();
+                dispatch(Intent::FocusSearch);
                 true
             }
             "backspace" => {
-                state::up();
+                dispatch(Intent::Up);
                 true
             }
-            "0" if alt => {
-                state::zoom_reset();
+            "0" => {
+                dispatch(Intent::ZoomReset);
                 true
             }
             _ => false,
@@ -184,30 +220,34 @@ fn on_event(ev: &RawEvent, win_w: f32) -> bool {
     if alt {
         return match key {
             "ArrowLeft" => {
-                state::back();
+                dispatch(Intent::Back);
                 true
             }
             "ArrowRight" => {
-                state::forward();
+                dispatch(Intent::Forward);
                 true
             }
             "ArrowUp" => {
-                state::up();
+                dispatch(Intent::Up);
                 true
             }
             "ArrowDown" => {
-                state::open_entry_or_focus();
+                dispatch(Intent::OpenFocused);
                 true
             }
             "d" | "D" => {
-                state::begin_address_edit();
+                dispatch(Intent::BeginAddress);
+                true
+            }
+            "Enter" => {
+                dispatch(Intent::Properties(None));
                 true
             }
             "1" | "2" | "3" | "4" => {
                 if let Some(i) = key.chars().next().and_then(|c| c.to_digit(10)) {
                     let idx = (i - 1) as usize;
                     if idx < state::tab_count() {
-                        state::activate_tab(idx);
+                        dispatch(Intent::ActivateTab(idx));
                     }
                 }
                 true
@@ -217,21 +257,32 @@ fn on_event(ev: &RawEvent, win_w: f32) -> bool {
     }
 
     match key {
-        "Escape" => state::escape(),
+        // Esc 先关右键菜单（和 Win11 一致），再退到「取消编辑 / 清搜索」这一层。
+        "Escape" => {
+            super::list::cancel_pending_rename();
+            if menu::escape() {
+                true
+            } else if state::can_escape() {
+                dispatch(Intent::Escape);
+                true
+            } else {
+                false
+            }
+        }
         "Enter" => {
-            state::open_focused();
+            dispatch(Intent::OpenFocused);
             true
         }
         "Backspace" => {
-            state::back();
+            dispatch(Intent::Back);
             true
         }
         "Delete" => {
-            state::delete_selection(shift);
+            dispatch(Intent::Delete { permanent: shift });
             true
         }
         " " | "Space" => {
-            state::toggle_quick_look();
+            dispatch(Intent::QuickLook);
             true
         }
         "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {
@@ -244,30 +295,42 @@ fn on_event(ev: &RawEvent, win_w: f32) -> bool {
             if delta == 0 {
                 return false;
             }
-            state::move_focus(delta, shift, false);
+            dispatch(Intent::MoveFocus {
+                delta,
+                extend: shift,
+                page: false,
+            });
             true
         }
         "PageUp" => {
-            state::move_focus(-1, shift, true);
+            dispatch(Intent::MoveFocus {
+                delta: -1,
+                extend: shift,
+                page: true,
+            });
             true
         }
         "PageDown" => {
-            state::move_focus(1, shift, true);
+            dispatch(Intent::MoveFocus {
+                delta: 1,
+                extend: shift,
+                page: true,
+            });
             true
         }
         "Home" => {
-            state::jump_focus(0);
+            dispatch(Intent::JumpFocus(0));
             true
         }
         "End" => {
-            state::jump_focus(state::row_count().saturating_sub(1));
+            dispatch(Intent::JumpFocus(state::row_count().saturating_sub(1)));
             true
         }
         _ => {
             // 首字母跳转（type-ahead）。
             let ch = key.chars().next().unwrap_or(' ');
             if ch.is_alphanumeric() || ch == '.' || ch == '_' {
-                state::type_ahead(ch);
+                dispatch(Intent::TypeAhead(ch));
                 true
             } else {
                 false
@@ -293,7 +356,14 @@ fn grid_columns() -> i32 {
         m => {
             let (cw, _) = m.cell();
             let (vw, _) = compose::layout::viewport_size();
-            let avail = vw - theme::SIDEBAR_W - 60.0 - if state::preview_open() { theme::PREVIEW_W } else { 0.0 };
+            let avail = vw
+                - theme::SIDEBAR_W
+                - 60.0
+                - if state::preview_open() {
+                    theme::PREVIEW_W
+                } else {
+                    0.0
+                };
             ((avail / cw).floor() as i32).max(1)
         }
     }

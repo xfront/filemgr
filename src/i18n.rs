@@ -1,0 +1,220 @@
+//! 轻量多语言：外部 `lang/<locale>.ini`，内置中文原文兜底。
+//!
+//! INI 每行 `原文=译文`，`#` / `;` 开头为注释。未命中的键返回原文本身，
+//! 所以边缘文案即使没翻译也不会变成乱码。语言由外部配置 `lang` 决定。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+thread_local! {
+    static LANG: RefCell<String> = const { RefCell::new(String::new()) };
+    static DICT: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static REV: RefCell<Option<compose::runtime::MutableState<String>>> = const { RefCell::new(None) };
+}
+
+/// 内置英文表：键就是界面里的中文原文。
+const EN_US: &[(&str, &str)] = &[
+    ("主页", "Home"),
+    ("回收站", "Recycle Bin"),
+    ("快速访问", "Quick access"),
+    ("最近访问", "Recent locations"),
+    ("此电脑", "This PC"),
+    ("新建", "New"),
+    ("剪切", "Cut"),
+    ("复制", "Copy"),
+    ("粘贴", "Paste"),
+    ("删除", "Delete"),
+    ("还原", "Restore"),
+    ("永久删除", "Delete permanently"),
+    ("清空回收站", "Empty Recycle Bin"),
+    ("重命名", "Rename"),
+    ("共享", "Share"),
+    ("排序", "Sort"),
+    ("查看", "View"),
+    ("筛选器", "Filter"),
+    ("详细信息", "Details"),
+    ("大图标", "Large icons"),
+    ("中图标", "Medium icons"),
+    ("列表", "List"),
+    ("主题", "Theme"),
+    ("浅色", "Light"),
+    ("深色", "Dark"),
+    ("液态玻璃", "Liquid glass"),
+    ("新建标签页", "New tab"),
+    ("关闭标签页", "Close tab"),
+    ("关闭其他标签页", "Close other tabs"),
+    ("名称", "Name"),
+    ("修改日期", "Date modified"),
+    ("类型", "Type"),
+    ("权限", "Permissions"),
+    ("所有者", "Owner"),
+    ("大小", "Size"),
+    ("打开", "Open"),
+    ("打开方式", "Open with"),
+    ("选择其他应用…", "Choose another app…"),
+    ("搜索应用", "Search apps"),
+    ("未找到应用", "No apps found"),
+    ("系统默认程序", "System default app"),
+    ("选择用于", "Choose an app for"),
+    ("个文件", "files"),
+    ("设为默认", "Set as default"),
+    ("设为默认（同类文件）", "Set as default (same file type only)"),
+    ("当前默认", "Current default"),
+    ("请先选择文件", "Select a file first"),
+    ("在新建标签中打开", "Open in new tab"),
+    ("刷新", "Refresh"),
+    ("撤销", "Undo"),
+    ("重做", "Redo"),
+    ("全选", "Select all"),
+    ("反选", "Invert selection"),
+    ("在文件资源管理器中显示", "Show in File Explorer"),
+    ("在终端中打开", "Open in terminal"),
+    ("复制文件路径", "Copy file path"),
+    ("属性", "Properties"),
+    ("快速预览", "Quick preview"),
+    ("计算大小", "Calculate size"),
+    ("打开文件位置", "Open file location"),
+    ("新建文件夹", "New folder"),
+    ("新建文本文档", "New Text Document"),
+    ("显示隐藏的项目", "Show hidden items"),
+    ("文件属性", "File properties"),
+    ("文件夹属性", "Folder properties"),
+    ("位置", "Location"),
+    ("创建时间", "Created"),
+    ("修改时间", "Modified"),
+    ("访问时间", "Accessed"),
+    ("完整路径", "Full path"),
+    ("卷", "Volume"),
+    ("只读", "Read-only"),
+    ("隐藏", "Hidden"),
+    ("系统", "System"),
+    ("压缩", "Compressed"),
+    ("加密", "Encrypted"),
+    ("确定", "OK"),
+    ("取消", "Cancel"),
+    ("应用", "Apply"),
+    ("升序", "Ascending"),
+    ("降序", "Descending"),
+    ("递增", "Ascending"),
+    ("递减", "Descending"),
+    ("文件夹优先", "Folders first"),
+    ("文件夹置顶", "Folders first"),
+    ("文本文档", "Text Document"),
+    ("预览窗格", "Preview pane"),
+    ("深色主题", "Dark theme"),
+    ("全部", "All"),
+    ("文档", "Documents"),
+    ("图片", "Pictures"),
+    ("音频", "Music"),
+    ("视频", "Videos"),
+    ("压缩包", "Archives"),
+    ("代码", "Code"),
+    ("其他", "Other"),
+    ("常规", "General"),
+    ("可写", "Writable"),
+    ("已选中", "selected"),
+    ("创建", "Created"),
+    ("已复制", "Copied"),
+    ("已移动", "Moved"),
+    ("已删除", "Deleted"),
+    ("文件夹", "Folder"),
+];
+
+fn lang_dir() -> PathBuf {
+    crate::fs::ops::user_data_dir().join("lang")
+}
+
+pub fn current_lang() -> String {
+    LANG.with(|l| {
+        if l.borrow().is_empty() {
+            let saved = crate::state::config_get("lang").unwrap_or_else(|| "zh_CN".into());
+            *l.borrow_mut() = saved;
+        }
+        l.borrow().clone()
+    })
+}
+
+/// 语言状态：在 `App::content()` 里读一次，切换语言即可整树重组。
+pub fn lang_state() -> compose::runtime::MutableState<String> {
+    REV.with(|r| {
+        if r.borrow().is_none() {
+            *r.borrow_mut() = Some(compose::runtime::mutableStateOf(current_lang()));
+        }
+        r.borrow().clone().unwrap()
+    })
+}
+
+pub fn set_lang(lang: &str) {
+    LANG.with(|l| *l.borrow_mut() = lang.to_string());
+    DICT.with(|d| d.borrow_mut().clear());
+    crate::state::config_set("lang", lang);
+    lang_state().set(lang.to_string());
+}
+
+fn load_dict(lang: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if lang != "zh_CN" {
+        for (key, value) in EN_US {
+            out.insert((*key).to_string(), (*value).to_string());
+        }
+    }
+    let Ok(text) = std::fs::read_to_string(lang_dir().join(format!("{lang}.ini"))) else {
+        return out;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with('[')
+        {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let (key, value) = (key.trim(), value.trim());
+            // 空值表示「保持中文原文」，不要把它当成译文塞进字典。
+            if !key.is_empty() && !value.is_empty() {
+                out.insert(key.to_string(), value.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 首次运行写出可编辑的语言文件（已存在则不覆盖用户的修改）。
+pub fn ensure_files() {
+    let dir = lang_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let zh = dir.join("zh_CN.ini");
+    if !zh.exists() {
+        let mut text = String::from("# 中文（原文即为界面文案，按需修改右侧即可）\n");
+        for (key, _) in EN_US {
+            text.push_str(key);
+            text.push_str("=\n");
+        }
+        let _ = std::fs::write(zh, text);
+    }
+    let en = dir.join("en_US.ini");
+    if !en.exists() {
+        let mut text = String::from("# English\n");
+        for (key, value) in EN_US {
+            text.push_str(key);
+            text.push('=');
+            text.push_str(value);
+            text.push('\n');
+        }
+        let _ = std::fs::write(en, text);
+    }
+}
+
+/// 取译文；未命中时返回原文。
+pub fn t(key: &str) -> String {
+    DICT.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.is_empty() {
+            *d = load_dict(&current_lang());
+        }
+        d.get(key).cloned().unwrap_or_else(|| key.to_string())
+    })
+}

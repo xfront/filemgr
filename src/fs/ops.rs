@@ -5,9 +5,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictPolicy {
     /// 跳过目标同名项。
     Skip,
@@ -32,7 +33,6 @@ pub enum OpMsg {
     },
 }
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static INBOX: Mutex<Vec<OpMsg>> = Mutex::new(Vec::new());
 
 fn push(msg: OpMsg) {
@@ -157,18 +157,17 @@ pub fn conflicts(items: &[PathBuf], dest_dir: &Path) -> Vec<(PathBuf, PathBuf)> 
         .collect()
 }
 
-/// 后台复制。`id` 用于把进度消息对应回 UI 的进度条。
-pub fn start_copy(items: Vec<PathBuf>, dest_dir: PathBuf, policy: ConflictPolicy) -> u64 {
-    run_op(items, dest_dir, policy, false)
+/// 后台复制。`id` 由归约发号，用于把进度消息对应回 UI 的进度条。
+pub fn start_copy_at(items: Vec<PathBuf>, dest_dir: PathBuf, policy: ConflictPolicy, id: u64) {
+    run_op(items, dest_dir, policy, false, id)
 }
 
 /// 后台移动（跨卷时退化为复制 + 删除）。
-pub fn start_move(items: Vec<PathBuf>, dest_dir: PathBuf, policy: ConflictPolicy) -> u64 {
-    run_op(items, dest_dir, policy, true)
+pub fn start_move_at(items: Vec<PathBuf>, dest_dir: PathBuf, policy: ConflictPolicy, id: u64) {
+    run_op(items, dest_dir, policy, true, id)
 }
 
-fn run_op(items: Vec<PathBuf>, dest_dir: PathBuf, policy: ConflictPolicy, move_src: bool) -> u64 {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+fn run_op(items: Vec<PathBuf>, dest_dir: PathBuf, policy: ConflictPolicy, move_src: bool, id: u64) {
     std::thread::spawn(move || {
         let result = do_transfer(&items, &dest_dir, &policy, move_src, id);
         match result {
@@ -180,7 +179,6 @@ fn run_op(items: Vec<PathBuf>, dest_dir: PathBuf, policy: ConflictPolicy, move_s
             }),
         }
     });
-    id
 }
 
 fn do_transfer(
@@ -242,26 +240,25 @@ fn do_transfer(
             let q = &queue;
             let counter = &done_bytes;
             let errs = &errs;
-            sc.spawn(move || loop {
-                let task = { q.lock().unwrap().pop() };
-                let Some((src, dst, len)) = task else { break };
-                match copy_file(&src, &dst, len) {
-                    Ok(()) => {
-                        counter.fetch_add(len, Ordering::Relaxed);
-                        push(OpMsg::Progress {
-                            id,
-                            done_bytes: counter.load(Ordering::Relaxed),
-                            total_bytes,
-                            current: dst
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                        });
+            sc.spawn(move || {
+                loop {
+                    let task = { q.lock().unwrap().pop() };
+                    let Some((src, dst, len)) = task else { break };
+                    match copy_file(&src, &dst, len) {
+                        Ok(()) => {
+                            counter.fetch_add(len, Ordering::Relaxed);
+                            push(OpMsg::Progress {
+                                id,
+                                done_bytes: counter.load(Ordering::Relaxed),
+                                total_bytes,
+                                current: dst
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                            });
+                        }
+                        Err(e) => errs.lock().unwrap().push(format!("{}: {e}", src.display())),
                     }
-                    Err(e) => errs
-                        .lock()
-                        .unwrap()
-                        .push(format!("{}: {e}", src.display())),
                 }
             });
         }
@@ -377,51 +374,234 @@ fn unique_name(dir: &Path, name: &str) -> String {
     cand
 }
 
-/// 删除到回收站（Windows 走 SHFileOperationW，其它平台直接删除）。
-pub fn delete_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
+fn unique_path(p: &Path) -> PathBuf {
+    let parent = p.parent().unwrap_or_else(|| Path::new("."));
+    let name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".to_string());
+    parent.join(unique_name(parent, &name))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+// ══════════════════ 回收站（应用内实现，跨平台一致） ══════════════════
+
+/// 回收站里的一项：`id` 是回收站目录内的实际文件名，原始位置另存在索引里。
+#[derive(Clone, Debug)]
+pub struct TrashRecord {
+    pub id: String,
+    pub name: String,
+    pub origin: PathBuf,
+    pub deleted_ms: i64,
+}
+
+pub fn user_data_dir() -> PathBuf {
     #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Shell::{
-            SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-            FO_DELETE, SHFILEOPSTRUCTW,
-        };
-        // pFrom 需要双 null 结尾的宽字符列表。
-        let mut joined: Vec<u16> = Vec::new();
-        for p in paths {
-            joined.extend(p.to_string_lossy().encode_utf16());
-            joined.push(0);
-        }
-        joined.push(0);
-        let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
-        op.hwnd = std::ptr::null_mut();
-        op.wFunc = FO_DELETE;
-        op.pFrom = joined.as_ptr();
-        op.pTo = std::ptr::null();
-        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
-        let code = unsafe { SHFileOperationW(&mut op) };
-        if code == 0 {
-            return Ok(paths.len());
-        }
-        // 回收站不可用（网络盘等）时退回永久删除由上层决定。
-        return Err(format!("删除失败（代码 {code}）"));
-    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from);
     #[cfg(not(windows))]
-    {
-        let mut n = 0usize;
-        for p in paths {
-            if p.is_dir() {
-                fs::remove_dir_all(p).map_err(|e| e.to_string())?;
-            } else {
-                fs::remove_file(p).map_err(|e| e.to_string())?;
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    base.unwrap_or_else(|| PathBuf::from("."))
+        .join("filemgr")
+        .join("Trash")
+}
+
+pub fn trash_dir() -> PathBuf {
+    user_data_dir()
+}
+
+fn index_path() -> PathBuf {
+    trash_dir().join("index.tsv")
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
             }
-            n += 1;
+        } else {
+            out.push(c);
         }
-        Ok(n)
     }
+    out
+}
+
+pub fn trash_records() -> Vec<TrashRecord> {
+    let Ok(text) = fs::read_to_string(index_path()) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 4 {
+                return None;
+            }
+            Some(TrashRecord {
+                id: cols[0].to_string(),
+                name: unesc(cols[1]),
+                origin: PathBuf::from(unesc(cols[2])),
+                deleted_ms: cols[3].parse().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+fn write_trash_records(records: &[TrashRecord]) -> Result<(), String> {
+    fs::create_dir_all(trash_dir()).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    for r in records {
+        text.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            r.id,
+            esc(&r.name),
+            esc(&r.origin.to_string_lossy()),
+            r.deleted_ms
+        ));
+    }
+    fs::write(index_path(), text).map_err(|e| e.to_string())
+}
+
+fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    // 跨卷时 rename 会失败，退回「复制 + 删除」。
+    if src.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for e in fs::read_dir(src).map_err(|e| e.to_string())? {
+            let e = e.map_err(|e| e.to_string())?;
+            move_path(&e.path(), &dst.join(e.file_name()))?;
+        }
+        fs::remove_dir_all(src).map_err(|e| e.to_string())?;
+    } else {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::copy(src, dst).map_err(|e| e.to_string())?;
+        fs::remove_file(src).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn absolute(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    }
+}
+
+/// 应用内回收站始终可用，普通删除不需要「不可撤销」确认。
+pub fn has_recycle_bin() -> bool {
+    true
+}
+
+pub fn delete_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
+    fs::create_dir_all(trash_dir()).map_err(|e| e.to_string())?;
+    let mut records = trash_records();
+    let stamp = now_ms();
+    let mut n = 0usize;
+    for (i, p) in paths.iter().enumerate() {
+        let id = format!("{stamp}_{i}");
+        let origin = absolute(p);
+        let name = origin
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| origin.to_string_lossy().into_owned());
+        move_path(&origin, &trash_dir().join(&id))?;
+        records.push(TrashRecord {
+            id,
+            name,
+            origin,
+            deleted_ms: stamp,
+        });
+        n += 1;
+    }
+    write_trash_records(&records)?;
+    Ok(n)
+}
+
+pub fn restore_from_trash(paths: &[PathBuf]) -> Result<usize, String> {
+    let mut records = trash_records();
+    let mut n = 0usize;
+    for p in paths {
+        let id = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(pos) = records.iter().position(|r| r.id == id) else {
+            continue;
+        };
+        let rec = records[pos].clone();
+        let mut dest = rec.origin.clone();
+        if dest.exists() {
+            dest = unique_path(&dest);
+        }
+        move_path(&trash_dir().join(&id), &dest)?;
+        records.remove(pos);
+        n += 1;
+    }
+    write_trash_records(&records)?;
+    Ok(n)
+}
+
+pub fn empty_trash() -> Result<usize, String> {
+    let records = trash_records();
+    for r in &records {
+        let p = trash_dir().join(&r.id);
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(p);
+        } else {
+            let _ = fs::remove_file(p);
+        }
+    }
+    write_trash_records(&[])?;
+    Ok(records.len())
 }
 
 /// 永久删除（Shift+Delete）。
 pub fn delete_forever(paths: &[PathBuf]) -> Result<usize, String> {
+    // 在回收站视图里永久删除时，索引也要同步移除，避免留下幽灵条目。
+    let root = trash_dir();
+    let ids: Vec<String> = paths
+        .iter()
+        .filter(|p| p.parent() == Some(root.as_path()))
+        .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .collect();
+    if !ids.is_empty() {
+        let mut records = trash_records();
+        records.retain(|r| !ids.contains(&r.id));
+        write_trash_records(&records)?;
+    }
     let mut n = 0usize;
     for p in paths {
         if p.is_dir() {

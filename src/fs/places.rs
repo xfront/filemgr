@@ -12,10 +12,12 @@ pub struct Volume {
     pub label: String,
     pub fs_name: String,
     pub total: u64,
-    pub free: u64,
     pub kind: VolumeKind,
 }
 
+/// 卷的介质类型。只有 Windows 能问出这些区分（GetDriveTypeW）；POSIX 上列不出介质，
+/// 所以那边只会用到 Fixed / Removable，其余变体留着给侧栏图标和文案分档。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeKind {
     Fixed,
@@ -48,10 +50,12 @@ impl VolumeKind {
     }
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 fn from_wide(buf: &[u16]) -> String {
     let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
@@ -109,23 +113,15 @@ pub fn volumes() -> Vec<Volume> {
                 label = from_wide(&label_buf);
                 fs_name = from_wide(&fs_buf);
             }
-            let (mut free, mut total) = (0u64, 0u64);
+            let (mut _free, mut total) = (0u64, 0u64);
             let mut avail = 0u64;
-            unsafe {
-                GetDiskFreeSpaceExW(
-                    wroot.as_ptr(),
-                    &mut avail,
-                    &mut total,
-                    &mut free,
-                )
-            };
+            unsafe { GetDiskFreeSpaceExW(wroot.as_ptr(), &mut avail, &mut total, &mut _free) };
             out.push(Volume {
                 root: PathBuf::from(root),
                 letter: Some(letter),
                 label,
                 fs_name,
                 total,
-                free,
                 kind,
             });
         }
@@ -133,21 +129,45 @@ pub fn volumes() -> Vec<Volume> {
     }
     #[cfg(not(windows))]
     {
-        let (mut free, mut total) = (0u64, 0u64);
-        std::fs::read_dir("/")
-            .map(|_| {
-                total = 0;
+        // POSIX 没有盘符：根挂载点之外，把各平台的自动挂载目录列出来。
+        // macOS 用 /Volumes，Linux 桌面用 /media 或 /run/media，服务器习惯 /mnt。
+        let mut roots = vec![PathBuf::from("/")];
+        for dir in ["/Volumes", "/media", "/run/media", "/mnt"] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for de in rd.flatten() {
+                    let p = de.path();
+                    if p.is_dir() {
+                        roots.push(p);
+                    }
+                }
+            }
+        }
+        roots
+            .into_iter()
+            .map(|root| {
+                let is_root = root == Path::new("/");
+                let label = if is_root {
+                    "/".to_string()
+                } else {
+                    root.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                let (_free, total) = space_of(&root).unwrap_or((0, 0));
+                Volume {
+                    root,
+                    letter: None,
+                    label,
+                    fs_name: String::new(),
+                    total,
+                    kind: if is_root {
+                        VolumeKind::Fixed
+                    } else {
+                        VolumeKind::Removable
+                    },
+                }
             })
-            .ok();
-        vec![Volume {
-            root: PathBuf::from("/"),
-            letter: None,
-            label: String::new(),
-            fs_name: String::new(),
-            total,
-            free,
-            kind: VolumeKind::Fixed,
-        }]
+            .collect()
     }
 }
 
@@ -165,12 +185,42 @@ pub fn volume_entries() -> Vec<FsEntry> {
         .into_iter()
         .map(|v| {
             let name = volume_display_name(&v);
-            let text = format!("{}, {}", v.kind.label(), v.fs_name);
+            // POSIX 上拿不到文件系统名（要读 /proc/mounts 或调 CoreServices），留空就别拼尾巴。
+            let text = if v.fs_name.is_empty() {
+                v.kind.label().to_string()
+            } else {
+                format!("{}, {}", v.kind.label(), v.fs_name)
+            };
             let mut e = FsEntry::virtual_dir(&name, v.root.clone(), &text);
             e.size = v.total;
             e
         })
         .collect()
+}
+
+/// 侧栏树用：`path` 下的直接子目录（跳过隐藏项，按名排序）。
+///
+/// 同步只读一层，仅在节点展开时调用，成本与展开的节点数成正比。
+/// `is_dir` 会跟随符号链接，所以指向目录的链接也能继续往下钻。
+pub fn child_dirs(path: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return out;
+    };
+    for de in rd.flatten() {
+        let p = de.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = p.file_name() else { continue };
+        let name = name.to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        out.push((name, p));
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,10 +296,17 @@ pub fn known_folder_path(kf: KnownFolder) -> Option<PathBuf> {
             }
         }
     }
-    // 非 Windows（或 API 失败）时回落到 $HOME 下的同名目录。
+    // 非 Windows（或 API 失败）：先问 XDG（Linux 桌面的目录名可以是本地化的，如 ~/桌面），
+    // 再回落到 $HOME 下的英文名。macOS 没有 user-dirs.dirs，直接走后者。
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
+    if kf == KnownFolder::Profile || kf == KnownFolder::Home {
+        return Some(home);
+    }
+    if let Some(p) = xdg_user_dir(kf, &home) {
+        return Some(p);
+    }
     let sub = match kf {
         KnownFolder::Desktop => "Desktop",
         KnownFolder::Downloads => "Downloads",
@@ -261,6 +318,47 @@ pub fn known_folder_path(kf: KnownFolder) -> Option<PathBuf> {
     };
     let p = home.join(sub);
     if p.is_dir() { Some(p) } else { Some(home) }
+}
+
+/// `~/.config/user-dirs.dirs` 里的 `XDG_*_DIR`，值里的 `$HOME` 会展开。
+#[cfg(windows)]
+fn xdg_user_dir(_kf: KnownFolder, _home: &Path) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+fn xdg_user_dir(kf: KnownFolder, home: &Path) -> Option<PathBuf> {
+    let want = match kf {
+        KnownFolder::Desktop => "XDG_DESKTOP_DIR",
+        KnownFolder::Downloads => "XDG_DOWNLOAD_DIR",
+        KnownFolder::Documents => "XDG_DOCUMENTS_DIR",
+        KnownFolder::Pictures => "XDG_PICTURES_DIR",
+        KnownFolder::Music => "XDG_MUSIC_DIR",
+        KnownFolder::Videos => "XDG_VIDEOS_DIR",
+        KnownFolder::Profile | KnownFolder::Home => return None,
+    };
+    let file = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(home.join(".config")))
+        .map(|d| d.join("user-dirs.dirs"))?;
+    let text = std::fs::read_to_string(file).ok()?;
+    for line in text.lines() {
+        let Some((key, rhs)) = line.trim().split_once('=') else {
+            continue;
+        };
+        if key != want {
+            continue;
+        }
+        let val = rhs
+            .trim()
+            .trim_matches('"')
+            .replace("$HOME", &home.to_string_lossy());
+        let p = PathBuf::from(val);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 /// 侧栏「快速访问」的固定项。
@@ -278,11 +376,93 @@ pub fn quick_access() -> Vec<(KnownFolder, PathBuf)> {
     .collect()
 }
 
-/// 「主页」虚拟页：快速访问文件夹 + 最近位置由上层补充。
-pub fn home_entries() -> Vec<FsEntry> {
-    quick_access()
+/// 「主页」页：列出个人目录（`~`）的全部条目，等同于打开用户主文件夹。
+///
+/// 命中已知文件夹（桌面 / 下载 / 文档…）的条目覆盖上专用图标，保持主页观感；
+/// 隐藏项遵循「显示隐藏文件」开关，排序交给上层的 `rebuild_tab`（与真实目录一致）。
+pub fn home_entries(show_hidden: bool) -> Vec<FsEntry> {
+    let Some(home) = known_folder_path(KnownFolder::Home) else {
+        // 拿不到个人目录时退回快速访问文件夹列表。
+        return quick_access()
+            .into_iter()
+            .map(|(k, p)| FsEntry::virtual_dir(k.label(), p, "文件夹").with_glyph(k.glyph()))
+            .collect();
+    };
+    // 已知文件夹路径 → 专用图标：命中就覆盖默认的 Folder 字形。
+    let known: Vec<(PathBuf, Glyph)> = quick_access()
         .into_iter()
-        .map(|(k, p)| FsEntry::virtual_dir(k.label(), p, "文件夹").with_glyph(k.glyph()))
+        .map(|(k, p)| (p, k.glyph()))
+        .collect();
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&home) else {
+        return out;
+    };
+    for de in rd.flatten() {
+        let e = super::entry::entry_from(&de);
+        if !show_hidden && e.hidden {
+            continue;
+        }
+        let e = match known.iter().find(|(p, _)| same_path(p, &e.path)) {
+            Some((_, g)) => e.with_glyph(*g),
+            None => e,
+        };
+        out.push(e);
+    }
+    out
+}
+
+/// 「回收站」虚拟页：显示应用内回收站里的条目。
+pub const TRASH_VIRTUAL: &str = "filemgr:trash";
+
+/// 回收站页的条目：路径指向回收站内部，但显示名/图标沿用删除前的文件。
+pub fn trash_entries() -> Vec<FsEntry> {
+    super::ops::trash_records()
+        .into_iter()
+        .filter_map(|r| {
+            let path = super::ops::trash_dir().join(&r.id);
+            let md = std::fs::metadata(&path).ok();
+            md.as_ref()?;
+            let is_dir = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size = md
+                .as_ref()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let mtime_ms = md
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(r.deleted_ms);
+            let ext = Path::new(&r.name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let owner = md
+                .as_ref()
+                .map(|m| super::entry::owner_of(&path, m))
+                .unwrap_or_default();
+            Some(FsEntry {
+                name: r.name,
+                path,
+                is_dir,
+                is_link: false,
+                hidden: false,
+                size,
+                mtime_ms,
+                created_ms: 0,
+                owner,
+                permissions: md
+                    .as_ref()
+                    .map(super::entry::permissions_of)
+                    .unwrap_or_default(),
+                ext,
+                virtual_item: false,
+                virtual_type: None,
+                size_known: !is_dir,
+                glyph: None,
+            })
+        })
         .collect()
 }
 
@@ -309,9 +489,13 @@ pub fn volume_tag(path: &Path) -> String {
 }
 
 /// 面包屑：`C:\a\b` → `[("C:", "C:\"), ("a", "C:\a"), ("b", "C:\a\b")]`。
-pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {    let text = path.to_string_lossy();
+pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    let text = path.to_string_lossy();
     if text == HOME_VIRTUAL {
         return vec![("主页".to_string(), PathBuf::from(HOME_VIRTUAL))];
+    }
+    if text == TRASH_VIRTUAL {
+        return vec![("回收站".to_string(), PathBuf::from(TRASH_VIRTUAL))];
     }
     if text == THIS_PC || text.starts_with("::{") {
         return vec![("此电脑".to_string(), PathBuf::from(THIS_PC))];
@@ -425,7 +609,9 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 pub fn norm_key(p: &Path) -> String {
-    let mut s = p.to_string_lossy().replace('/', std::path::MAIN_SEPARATOR_STR);
+    let mut s = p
+        .to_string_lossy()
+        .replace('/', std::path::MAIN_SEPARATOR_STR);
     while s.ends_with(std::path::MAIN_SEPARATOR_STR) && s.len() > 3 {
         s.pop();
     }
@@ -468,7 +654,22 @@ pub fn space_of(path: &Path) -> Option<(u64, u64)> {
         }
         return None;
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+            return None;
+        };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        // 空闲按 f_bavail（非 root 可用）算，和「属性」对话框里用户看到的一致。
+        let bs = st.f_frsize.max(1) as u64;
+        Some((bs * st.f_bavail as u64, bs * st.f_blocks as u64))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = path;
         None
@@ -480,15 +681,24 @@ pub fn open_in_os(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         let p = path.to_string_lossy().into_owned();
-        std::process::Command::new("explorer.exe").arg(p).spawn().map(|_| ())
+        std::process::Command::new("explorer.exe")
+            .arg(p)
+            .spawn()
+            .map(|_| ())
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(path).spawn().map(|_| ())
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
     }
 }
 
@@ -502,8 +712,18 @@ pub fn reveal_in_os(path: &Path) -> std::io::Result<()> {
             .spawn()
             .map(|_| ())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
+        // Finder 的「选中该项」是 `open -R`。
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // 没有跨家文件管理器通用的「选中」入口，退回打开所在目录。
         open_in_os(path.parent().unwrap_or(path))
     }
 }
@@ -524,11 +744,31 @@ pub fn open_terminal(path: &Path) -> std::io::Result<()> {
             })
             .map(|_| ())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("x-terminal-emulator")
-            .current_dir(path)
+        std::process::Command::new("open")
+            .args(["-a", "Terminal"])
+            .arg(path)
             .spawn()
             .map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Linux 没有统一入口：先问 freedesktop 的 alternatives 名，再挨个试常见几家。
+        // 各家指定工作目录的参数不同（--working-directory / --cwd），统一用继承的 cwd。
+        let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "没有可用的终端程序");
+        for prog in [
+            "x-terminal-emulator",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "xterm",
+        ] {
+            match std::process::Command::new(prog).current_dir(path).spawn() {
+                Ok(_) => return Ok(()),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 }

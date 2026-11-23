@@ -76,7 +76,9 @@ fn local_fields(ms: i64) -> (i32, u32, u32, u32, u32, u32) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-        use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        use windows_sys::Win32::System::Time::{
+            FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime,
+        };
         // FILETIME 起点是 1601-01-01，与 Unix 起点相差 11644473600 秒。
         let hundred_ns = ms as i64 * 10_000 + 116_444_736_000_000_000;
         let ft = FILETIME {
@@ -103,7 +105,14 @@ fn local_fields(ms: i64) -> (i32, u32, u32, u32, u32, u32) {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
-    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32, (rem % 60) as u32)
+    (
+        y,
+        m,
+        d,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
 }
 
 /// Howard Hinnant 的 civil_from_days（无依赖的 UTC 日历换算）。
