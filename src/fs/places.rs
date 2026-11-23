@@ -396,41 +396,6 @@ pub fn quick_access() -> Vec<(KnownFolder, PathBuf)> {
     .collect()
 }
 
-/// 「主页」页：列出个人目录（`~`）的全部条目，等同于打开用户主文件夹。
-///
-/// 命中已知文件夹（桌面 / 下载 / 文档…）的条目覆盖上专用图标，保持主页观感；
-/// 隐藏项遵循「显示隐藏文件」开关，排序交给上层的 `rebuild_tab`（与真实目录一致）。
-pub fn home_entries(show_hidden: bool) -> Vec<FsEntry> {
-    let Some(home) = known_folder_path(KnownFolder::Home) else {
-        // 拿不到个人目录时退回快速访问文件夹列表。
-        return quick_access()
-            .into_iter()
-            .map(|(k, p)| FsEntry::virtual_dir(k.label(), p, "文件夹").with_glyph(k.glyph()))
-            .collect();
-    };
-    // 已知文件夹路径 → 专用图标：命中就覆盖默认的 Folder 字形。
-    let known: Vec<(PathBuf, Glyph)> = quick_access()
-        .into_iter()
-        .map(|(k, p)| (p, k.glyph()))
-        .collect();
-    let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(&home) else {
-        return out;
-    };
-    for de in rd.flatten() {
-        let e = super::entry::entry_from(&de);
-        if !show_hidden && e.hidden {
-            continue;
-        }
-        let e = match known.iter().find(|(p, _)| same_path(p, &e.path)) {
-            Some((_, g)) => e.with_glyph(*g),
-            None => e,
-        };
-        out.push(e);
-    }
-    out
-}
-
 /// 「回收站」虚拟页：显示应用内回收站里的条目。
 pub const TRASH_VIRTUAL: &str = "filemgr:trash";
 
@@ -487,11 +452,30 @@ pub fn trash_entries() -> Vec<FsEntry> {
 }
 
 pub const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+
+/// 旧版本主页的虚拟路径，只用于兼容旧地址输入；主页本身现在是真实个人目录。
 pub const HOME_VIRTUAL: &str = "filemgr:home";
+
+/// 主页标签的真实路径；拿不到时回退到旧虚拟路径，避免界面直接失效。
+pub fn home_path() -> PathBuf {
+    known_folder_path(KnownFolder::Home)
+        .or_else(|| known_folder_path(KnownFolder::Profile))
+        .unwrap_or_else(|| PathBuf::from(HOME_VIRTUAL))
+}
 
 pub fn is_virtual(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.starts_with("filemgr:") || s.starts_with("::")
+}
+
+/// 地址栏输入框里显示的路径文本。
+///
+/// 主页现在本身就是真实目录；旧的 `filemgr:home` 输入仍换算成真实 home。
+pub fn address_text(path: &Path) -> String {
+    if path.to_string_lossy() == HOME_VIRTUAL {
+        return home_path().to_string_lossy().into_owned();
+    }
+    path.to_string_lossy().into_owned()
 }
 
 /// 路径所属卷的标签：`C:\x` → `C:`；UNC → 共享名；取不到时空串。
@@ -512,7 +496,7 @@ pub fn volume_tag(path: &Path) -> String {
 pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
     let text = path.to_string_lossy();
     if text == HOME_VIRTUAL {
-        return vec![("主页".to_string(), PathBuf::from(HOME_VIRTUAL))];
+        return vec![("主页".to_string(), home_path())];
     }
     if text == TRASH_VIRTUAL {
         return vec![("回收站".to_string(), PathBuf::from(TRASH_VIRTUAL))];
@@ -568,7 +552,7 @@ pub fn parse_address(raw: &str) -> Option<PathBuf> {
     }
     let lower = text.to_lowercase();
     if lower == "shell:home" || lower == "主页" {
-        return Some(PathBuf::from(HOME_VIRTUAL));
+        return Some(home_path());
     }
     if lower == "shell:thispc" || lower == "此电脑" || lower == "shell:mycomputer" {
         return Some(PathBuf::from(THIS_PC));
@@ -679,9 +663,18 @@ fn expand_vars(input: &str) -> String {
     out
 }
 
-/// 比较两个路径是否指向同一位置（Windows/macOS 忽略大小写与结尾斜杠）。
+/// 比较两个路径是否指向同一位置（Windows 忽略大小写与结尾斜杠）。
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    norm_key(a) == norm_key(b)
+    if norm_key(a) == norm_key(b) {
+        return true;
+    }
+    // macOS 既可能大小写不敏感，也可能格式化成大小写敏感卷；不能无条件小写。
+    // 字符串不等时用 canonicalize 让文件系统给出真实答案。
+    #[cfg(target_os = "macos")]
+    if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return x == y;
+    }
+    false
 }
 
 pub fn norm_key(p: &Path) -> String {
@@ -698,18 +691,14 @@ pub fn norm_key(p: &Path) -> String {
         }
         s = s.to_lowercase();
     }
-    // macOS 默认文件系统大小写不敏感；路径比较与 Windows 一样归一化。
-    #[cfg(target_os = "macos")]
-    {
-        s = s.to_lowercase();
-    }
+    // macOS 的大小写折叠放在 same_path 里用 canonicalize 判断，不能在这里无条件做。
     s
 }
 
 /// 上一级目录（到盘符根时返回 None，与资源管理器的向上按钮一致）。
 pub fn parent_dir(p: &Path) -> Option<PathBuf> {
     if is_virtual(p) {
-        return Some(PathBuf::from(HOME_VIRTUAL));
+        return Some(home_path());
     }
     let parent = p.parent()?;
     if parent.as_os_str().is_empty() {
@@ -871,5 +860,21 @@ mod tests {
             assert_eq!(expand_vars("$HOME/Downloads"), expected);
             assert_eq!(expand_vars("${HOME}/Downloads"), expected);
         }
+    }
+
+    #[test]
+    fn home_page_uses_real_profile_directory() {
+        let home = home_path();
+        assert!(!is_virtual(&home), "主页必须是真实目录: {home:?}");
+        assert_eq!(parse_address("shell:home"), Some(home.clone()));
+        assert_eq!(parse_address("主页"), Some(home.clone()));
+        assert_eq!(address_text(&home), home.to_string_lossy());
+        // 旧虚拟地址仍兼容成真实目录。
+        assert_eq!(address_text(Path::new(HOME_VIRTUAL)), home.to_string_lossy());
+        assert_eq!(parent_dir(Path::new(HOME_VIRTUAL)), Some(home));
+        assert_eq!(
+            address_text(Path::new(TRASH_VIRTUAL)),
+            TRASH_VIRTUAL
+        );
     }
 }

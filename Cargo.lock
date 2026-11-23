@@ -506,6 +506,7 @@ dependencies = [
  "rustmp",
  "valo",
  "windows-sys 0.101.0",
+ "winres",
 ]
 
 [[package]]
@@ -1823,8 +1824,6 @@ dependencies = [
 [[package]]
 name = "rustmp"
 version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dd2be7d541e01ab6a5dae849fa8121f8273f7daf53634c1ff6a4d5261e26785"
 dependencies = [
  "rustmp-core",
  "rustmp-macros",
@@ -1834,8 +1833,6 @@ dependencies = [
 [[package]]
 name = "rustmp-core"
 version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efdae2b31d8100148943acd05e68c14ffd836009d8e84bce2f89edf9c55b51a0"
 dependencies = [
  "android-activity",
  "arboard",
@@ -1857,8 +1854,6 @@ dependencies = [
 [[package]]
 name = "rustmp-macros"
 version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d035ee848cc100fc5c5aa746e9d145d158f0f34928792ade60a14ded22f74e64"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1868,8 +1863,6 @@ dependencies = [
 [[package]]
 name = "rustmp-material"
 version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0d347149da76dcdb30b32b3f18df9f796e8d0bfd5a48dbebc9642a88bb19be2"
 dependencies = [
  "image",
  "rustmp-core",
@@ -2209,6 +2202,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "pin-project-lite",
+]
+
+[[package]]
+name = "toml"
+version = "0.5.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4f7f0dd8d50a853a531c426359045b1998f04219d88799810762cd4ad314234"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -3068,6 +3070,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winres"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b68db261ef59e9e52806f688020631e987592bd83619edccda9c47d42cde4f6c"
+dependencies = [
+ "toml",
 ]
 
 [[package]]

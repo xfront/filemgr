@@ -18,6 +18,7 @@ pub enum Launch {
     /// Windows / PATH 上的可执行文件。
     Exe(PathBuf),
     /// macOS 的 `.app` 名字，用 `open -a` 启动。
+    #[cfg(target_os = "macos")]
     MacApp(String),
 }
 
@@ -155,8 +156,12 @@ pub fn app_from_id(id: &str) -> Option<OpenWithApp> {
         }
         return None;
     }
-    if let Some(name) = id.strip_prefix("mac:") {
-        return Some(mac_app(name));
+    if let Some(_name) = id.strip_prefix("mac:") {
+        // 只在候选仍然存在时还原，避免卸载应用后留下永久失效的保存项。
+        return platform_candidates_cached()
+            .iter()
+            .find(|a| a.id == id)
+            .cloned();
     }
     None
 }
@@ -184,6 +189,7 @@ pub fn open_with_app(paths: &[PathBuf], app: &OpenWithApp) -> io::Result<()> {
             Command::new(&args[0]).args(&args[1..]).spawn().map(|_| ())
         }
         Launch::Exe(exe) => Command::new(exe).args(paths).spawn().map(|_| ()),
+        #[cfg(target_os = "macos")]
         Launch::MacApp(name) => Command::new("open")
             .arg("-a")
             .arg(name)
@@ -254,6 +260,7 @@ fn path_app(path: &Path) -> OpenWithApp {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn mac_app(name: &str) -> OpenWithApp {
     OpenWithApp {
         id: format!("mac:{name}"),
@@ -263,6 +270,7 @@ fn mac_app(name: &str) -> OpenWithApp {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn which(name: &str) -> Option<PathBuf> {
     let p = Path::new(name);
     if p.components().count() > 1 {
@@ -411,29 +419,47 @@ fn platform_candidates() -> Vec<OpenWithApp> {
 }
 
 #[cfg(target_os = "macos")]
+fn push_mac_app(out: &mut Vec<OpenWithApp>, path: &Path) {
+    if !path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        return;
+    }
+    let Some(name) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let app = mac_app(&name);
+    if !out.iter().any(|a| a.id == app.id) {
+        out.push(app);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn platform_candidates() -> Vec<OpenWithApp> {
-    let mut dirs = vec![PathBuf::from("/Applications")];
+    let mut dirs = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/Applications/Utilities"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Library/CoreServices"),
+    ];
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join("Applications"));
     }
-    let mut out = Vec::new();
+    let mut out: Vec<OpenWithApp> = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-            {
-                continue;
-            }
-            let Some(name) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            let app = mac_app(&name);
-            if !out.iter().any(|a| a.id == app.id) {
-                out.push(app);
+            push_mac_app(&mut out, &path);
+            // Utilities 等常见分组在下一层，扫一层即可覆盖大多数系统应用。
+            if path.is_dir() {
+                if let Ok(children) = std::fs::read_dir(path) {
+                    for child in children.flatten() {
+                        push_mac_app(&mut out, &child.path());
+                    }
+                }
             }
         }
     }

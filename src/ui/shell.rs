@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use compose::layout::{
-    Alignment, Arrangement, Box, Column, CrossAxisAlignment, DrawBuilder, Modifier, NodeRef,
+    Alignment, Arrangement, Box, Canvas, Column, CrossAxisAlignment, DrawBuilder, Modifier, NodeRef,
     Policy, Row, Spacer, add_node, dispatch_click_at, last_click_local, viewport_size,
     with_content_scope,
 };
@@ -21,7 +21,7 @@ use compose::material::widgets::{
 use std::rc::Rc;
 
 use super::{ctl, dialogs, icons, list, menu, preview, theme};
-use crate::fs::entry::Glyph;
+use crate::fs::entry::{self, Glyph};
 use crate::fs::places::{self, KnownFolder};
 use crate::i18n::t;
 use crate::mvi::{Intent, dispatch};
@@ -968,12 +968,7 @@ fn sidebar() {
             group_label(&t("快速访问"));
             let mut qa: Vec<TreeRow> = places::quick_access()
                 .into_iter()
-                .map(|(kf, p)| TreeRow {
-                    label: t(kf.label()),
-                    glyph: kf.glyph(),
-                    path: p,
-                    depth: 0,
-                })
+                .map(|(kf, p)| tree_row_data(t(kf.label()), kf.glyph(), p, 0))
                 .collect();
             expand_rows(&mut qa);
             for r in &qa {
@@ -988,14 +983,14 @@ fn sidebar() {
                 &trash,
                 places::same_path(&cur, &trash),
             );
-            // 主页跟在回收站下方，按普通树节点渲染，可展开其子目录。
-            let home = PathBuf::from(places::HOME_VIRTUAL);
-            let mut home_rows = vec![TreeRow {
-                label: t(KnownFolder::Home.label()),
-                glyph: KnownFolder::Home.glyph(),
-                path: home,
-                depth: 0,
-            }];
+            // 主页跟在回收站下方，按普通树节点渲染；节点路径就是真实个人目录。
+            let home = places::home_path();
+            let mut home_rows = vec![tree_row_data(
+                t(KnownFolder::Home.label()),
+                KnownFolder::Home.glyph(),
+                home,
+                0,
+            )];
             expand_rows(&mut home_rows);
             for r in &home_rows {
                 tree_row(r);
@@ -1006,11 +1001,13 @@ fn sidebar() {
             // 磁盘卷直接作为一级树节点出现。
             let mut pc: Vec<TreeRow> = places::volumes()
                 .into_iter()
-                .map(|v| TreeRow {
-                    label: places::volume_display_name(&v),
-                    glyph: v.kind.glyph(),
-                    path: v.root,
-                    depth: 0,
+                .map(|v| {
+                    tree_row_data(
+                        places::volume_display_name(&v),
+                        v.kind.glyph(),
+                        v.root,
+                        0,
+                    )
                 })
                 .collect();
             expand_rows(&mut pc);
@@ -1057,6 +1054,18 @@ struct TreeRow {
     glyph: Glyph,
     path: PathBuf,
     depth: usize,
+    is_link: bool,
+}
+
+fn tree_row_data(label: String, glyph: Glyph, path: PathBuf, depth: usize) -> TreeRow {
+    let is_link = entry::is_link_path(&path);
+    TreeRow {
+        label,
+        glyph,
+        path,
+        depth,
+        is_link,
+    }
 }
 
 /// 就地展开：对每一行，若处于展开态，就把其子节点插到正后方（深度 +1），
@@ -1076,35 +1085,18 @@ fn expand_rows(rows: &mut Vec<TreeRow>) {
         };
         if expanded {
             let mut kids: Vec<TreeRow> = Vec::new();
-            if state::is_home(&path) {
-                // 「主页」是虚拟路径，展开时列出真实个人目录的子文件夹。
-                if let Some(home) = places::known_folder_path(KnownFolder::Home) {
-                    for (name, p) in places::child_dirs(&home) {
-                        kids.push(TreeRow {
-                            label: name,
-                            glyph: Glyph::Folder,
-                            path: p,
-                            depth,
-                        });
-                    }
-                }
-            } else if places::same_path(&path, std::path::Path::new(places::THIS_PC)) {
+            if places::same_path(&path, std::path::Path::new(places::THIS_PC)) {
                 for v in places::volumes() {
-                    kids.push(TreeRow {
-                        label: places::volume_display_name(&v),
-                        glyph: v.kind.glyph(),
-                        path: v.root,
+                    kids.push(tree_row_data(
+                        places::volume_display_name(&v),
+                        v.kind.glyph(),
+                        v.root,
                         depth,
-                    });
+                    ));
                 }
             } else {
                 for (name, p) in places::child_dirs(&path) {
-                    kids.push(TreeRow {
-                        label: name,
-                        glyph: Glyph::Folder,
-                        path: p,
-                        depth,
-                    });
+                    kids.push(tree_row_data(name, Glyph::Folder, p, depth));
                 }
             }
             rows.splice(i + 1..i + 1, kids);
@@ -1146,6 +1138,7 @@ fn tree_row(r: &TreeRow) {
     let p = path.clone();
     let l = r.label.clone();
     let glyph = r.glyph;
+    let is_link = r.is_link;
     register_tree_target(id.clone(), path);
     let drop_path = p.clone();
     // 箭头命中区：从行首到缩进 + 箭头宽（18px）为止，其余落在文本/图标上算导航。
@@ -1199,13 +1192,20 @@ fn tree_row(r: &TreeRow) {
         Box(Modifier::new().width(18.0), Alignment::Center, move || {
             icon(chev, 10.0, fg, Modifier::new())
         });
-        icons::entry_icon(glyph, 16.0, Modifier::new());
+        Box(Modifier::new().size(16.0, 16.0), Alignment::TopStart, move || {
+            icons::entry_icon(glyph, 16.0, Modifier::new());
+            if is_link {
+                Canvas(Modifier::new().size(16.0, 16.0), move |b, x, y, w, h| {
+                    icons::draw_link_badge(b, x, y, w, h, colors);
+                });
+            }
+        });
         ctl::clip_text(
             &l,
             theme::body(colors.on_surface),
-            (theme::SIDEBAR_W - indent - 48.0).max(30.0),
+            (theme::SIDEBAR_W - indent - 54.0).max(30.0),
             0,
-            Modifier::new().padding_ltrb(7.0, 0.0, 0.0, 0.0),
+            Modifier::new().padding_ltrb(15.0, 0.0, 0.0, 0.0),
         );
     });
 }

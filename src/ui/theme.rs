@@ -28,7 +28,7 @@ pub const COL_PERM_W: f32 = 96.0;
 pub const COL_OWNER_W: f32 = 104.0;
 pub const COL_SIZE_W: f32 = 104.0;
 /// 名称列文字起点：行左内边距 + 图标 + 间距。
-pub const NAME_X: f32 = 38.0;
+pub const NAME_X: f32 = 20.0;
 pub const ROW_PAD_R: f32 = 14.0;
 /// 重命名编辑框需要让开的右侧列宽。
 pub const RENAME_RIGHT: f32 =

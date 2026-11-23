@@ -434,15 +434,9 @@ fn fill(m: &mut Model, fx: &mut Vec<Effect>) {
     let vpath = path.to_string_lossy().into_owned();
     // 侧栏树同步展开到当前项：把选中路径所在的那条链先展开。
     reveal_tree(m, &path);
-    if vpath == places::HOME_VIRTUAL || vpath == places::TRASH_VIRTUAL {
-        let show_hidden = m.show_hidden;
+    if vpath == places::TRASH_VIRTUAL {
         let tab = m.tab_mut();
-        tab.entries = if vpath == places::TRASH_VIRTUAL {
-            places::trash_entries()
-        } else {
-            places::home_entries(show_hidden)
-        };
-        // 与真实目录一致：走 rebuild_tab 应用排序与查询 / 分类过滤。
+        tab.entries = places::trash_entries();
         rebuild_tab(tab);
         tab.loading = false;
         tab.token = u64::MAX;
@@ -597,10 +591,9 @@ fn navigate(m: &mut Model, path: PathBuf) -> Vec<Effect> {
 }
 
 /// 把 `path` 在侧栏树里的整条祖先链（含所属磁盘与「此电脑」）标成展开，
-/// 好让当前项一进来就可见。主页是虚拟页，不参与。
+/// 好让当前项一进来就可见。主页是侧栏的可展开树节点，单独处理。
 fn reveal_tree(m: &mut Model, path: &Path) {
     if is_home(path) {
-        // 主页现在是侧栏的可展开树节点：进入主页也要把它记成展开态。
         m.tab_mut().tree_expanded.insert(path.to_path_buf());
         return;
     }
@@ -643,7 +636,7 @@ fn forward(m: &mut Model) -> Vec<Effect> {
 
 fn up(m: &mut Model) -> Vec<Effect> {
     let cur = m.tab().path.clone();
-    if is_home(&cur) || is_this_pc(&cur) {
+    if is_this_pc(&cur) {
         return Vec::new();
     }
     match places::parent_dir(&cur) {
@@ -1143,20 +1136,27 @@ fn copy_selection(m: &mut Model, cut: bool) -> Vec<Effect> {
     fx
 }
 
+/// 此电脑 / 回收站是虚拟页，不能作为粘贴、拖放和创建的目标；
+/// 主页现在是真实目录，走普通路径即可。
+fn writable_dest(path: &std::path::Path) -> Option<PathBuf> {
+    if is_virtual(path) || is_trash(path) {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
 fn paste(m: &mut Model) -> Vec<Effect> {
     let Some((kind, items)) = m.clip.clone() else {
         return Vec::new();
     };
     let tab = m.tab();
-    if tab.search.is_some()
-        || is_virtual(&tab.path)
-        || m.conflict.is_some()
-        || m.progress.is_some()
-    {
+    if tab.search.is_some() || m.conflict.is_some() || m.progress.is_some() {
         return Vec::new();
     }
-    let dest = tab.path.clone();
-    if is_trash(&dest) || !dest.is_dir() {
+    let Some(dest) = writable_dest(&tab.path) else {
+        return Vec::new();
+    };
+    if !dest.is_dir() {
         return Vec::new();
     }
     // 和拖放一致：剪贴板里失效的源、虚拟项和「把源粘进自己子树」都要挡掉。
@@ -1172,13 +1172,13 @@ fn paste(m: &mut Model) -> Vec<Effect> {
 
 /// 视图内拖放：目标必须是真实文件夹，且不能是源目录本身或它的子孙。
 fn drop_items(m: &mut Model, kind: ClipKind, items: Vec<PathBuf>, dest: PathBuf) -> Vec<Effect> {
-    if m.tab().search.is_some()
-        || is_virtual(&dest)
-        || is_trash(&dest)
-        || !dest.is_dir()
-        || m.conflict.is_some()
-        || m.progress.is_some()
-    {
+    if m.tab().search.is_some() || m.conflict.is_some() || m.progress.is_some() {
+        return Vec::new();
+    }
+    let Some(dest) = writable_dest(&dest) else {
+        return Vec::new();
+    };
+    if !dest.is_dir() {
         return Vec::new();
     }
     let items: Vec<PathBuf> = items
@@ -1260,10 +1260,9 @@ fn delete(m: &mut Model, permanent: bool) -> Vec<Effect> {
 }
 
 fn create(m: &mut Model, name: &str, is_dir: bool, rename_after: bool) -> Vec<Effect> {
-    let dir = m.tab().path.clone();
-    if is_virtual(&dir) {
+    let Some(dir) = writable_dest(&m.tab().path) else {
         return Vec::new();
-    }
+    };
     vec![Effect::Create {
         dir,
         name: name.to_string(),
@@ -1852,6 +1851,39 @@ mod tests {
     }
 
     #[test]
+    fn home_page_is_real_directory_and_accepts_paste() {
+        let home = places::home_path();
+        if places::is_virtual(&home) || !home.is_dir() {
+            return;
+        }
+        let src = std::env::temp_dir().join(format!(
+            "filemgr-home-paste-src-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&src, b"x").unwrap();
+        let mut m = empty_model();
+        m.clip = Some((ClipKind::Copy, vec![src.clone()]));
+        m.tab_mut().path = home.clone();
+        assert!(!crate::state::is_virtual(&m.tab().path));
+        assert_eq!(writable_dest(&m.tab().path), Some(home.clone()));
+
+        let effects = paste(&mut m);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::CheckConflicts(op)] if op.dest == home
+        ));
+
+        // 其它虚拟页仍不能写入。
+        m.tab_mut().path = PathBuf::from(places::TRASH_VIRTUAL);
+        assert!(paste(&mut m).is_empty());
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
     fn paste_rejects_destination_inside_source() {
         let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
@@ -1908,6 +1940,28 @@ mod tests {
             m.clip,
             Some((ClipKind::Cut, vec![PathBuf::from("/tmp/filemgr-cut-b.txt")]))
         );
+    }
+
+    #[test]
+    fn toggle_set_default_keeps_open_with_dialog() {
+        let mut m = empty_model();
+        m.open_with = Some(OpenWithReq {
+            paths: vec![PathBuf::from("/tmp/a.txt")],
+            apps: vec![crate::fs::open_with::system_app()],
+            selected: 0,
+            set_default: false,
+            ext: Some("txt".into()),
+            default_id: None,
+        });
+
+        let fx = reduce(&mut m, Intent::SetOpenWithDefault(true));
+        assert!(fx.is_empty(), "勾选不应触发打开或关闭对话框");
+        let req = m.open_with.as_ref().expect("对话框应保持打开");
+        assert!(req.set_default);
+
+        reduce(&mut m, Intent::SetOpenWithDefault(false));
+        assert!(!m.open_with.as_ref().unwrap().set_default);
+        assert!(m.open_with.is_some());
     }
 
     #[test]
@@ -2074,7 +2128,7 @@ mod tests {
     fn home_tree_expands_and_collapses() {
         let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
         let mut m = empty_model();
-        let home = PathBuf::from(places::HOME_VIRTUAL);
+        let home = places::home_path();
 
         reduce(&mut m, Intent::ToggleTree(home.clone()));
         assert!(m.tab().tree_expanded.contains(&home));
