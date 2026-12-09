@@ -31,7 +31,7 @@ pub enum ConflictPolicy {
     Overwrite,
     /// 保留两者（`名称 - 副本.ext`）。
     KeepBoth,
-    /// 用对话框里输入的名称落地；仍会避开磁盘和本批次的同名项。
+    /// 用对话框里输入的名称精确落地；已存在则覆盖并备份，同批次撞名自动避让。
     CustomName(String),
 }
 
@@ -498,7 +498,9 @@ fn do_transfer(
             continue;
         }
         reserved.insert(dst.clone());
-        let backup = if dst.exists() && matches!(policy, ConflictPolicy::Overwrite) {
+        // CustomName 指向已存在的文件时也是覆盖，必须先备份；指向空名字时只是重命名。
+        let overwrite = matches!(policy, ConflictPolicy::Overwrite | ConflictPolicy::CustomName(_));
+        let backup = if dst.exists() && overwrite {
             let path = backup_dir().join(format!("{}-{}-{}", now_ms(), id, records.len()));
             match backup_tree(&dst, &path) {
                 Ok(()) => Some(path),
@@ -669,6 +671,21 @@ fn resolve_name(
     policy: &ConflictPolicy,
     reserved: &HashSet<PathBuf>,
 ) -> Option<String> {
+    if let ConflictPolicy::CustomName(custom) = policy {
+        // 不允许借输入框跳目录：只取最后一段文件名。目标为空就是重命名，
+        // 已存在则按覆盖处理（备份在规划阶段完成）；同批次撞名仍要避重。
+        let base = std::path::Path::new(custom)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| name.to_string());
+        return if reserved.contains(&dir.join(&base)) {
+            Some(keep_both_name_reserved(dir, &base, reserved))
+        } else {
+            Some(base)
+        };
+    }
+
     let dst = dir.join(name);
     let disk_exists = dst.exists();
     let reserved_exists = reserved.contains(&dst);
@@ -679,15 +696,6 @@ fn resolve_name(
         ConflictPolicy::Skip => None,
         // 只有磁盘上真有同名项时覆盖；同一批次里撞名不能让两个 worker 写同一个文件。
         ConflictPolicy::Overwrite if disk_exists && !reserved_exists => Some(name.to_string()),
-        ConflictPolicy::CustomName(custom) => {
-            // 不允许借输入框跳目录：只取最后一段文件名，再按本批次避重。
-            let base = std::path::Path::new(custom)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| name.to_string());
-            Some(keep_both_name_reserved(dir, &base, reserved))
-        }
         _ => Some(keep_both_name_reserved(dir, name, reserved)),
     }
 }
@@ -1834,6 +1842,64 @@ mod tests {
         assert_ne!(records[0].dst, records[1].dst);
         assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"one");
         assert_eq!(fs::read(dst_dir.join("a - 副本.txt")).unwrap(), b"two");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn custom_name_uses_typed_name_when_target_is_free() {
+        let root = temp_dir();
+        let src = root.join("src/a.txt");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(&src, b"new").unwrap();
+        let original_conflict = dst_dir.join("a.txt");
+        fs::write(&original_conflict, b"old").unwrap();
+
+        let (_, ok, errors, records, _) = do_transfer(
+            &[src.clone()],
+            &dst_dir,
+            &ConflictPolicy::CustomName("renamed.txt".into()),
+            false,
+            993,
+            &test_control(),
+        )
+        .unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(ok, 1);
+        assert_eq!(fs::read(dst_dir.join("renamed.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(&original_conflict).unwrap(), b"old");
+        assert!(!dst_dir.join("renamed - 副本.txt").exists());
+        assert!(records[0].backup.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn custom_name_overwrites_existing_typed_target_with_backup() {
+        let root = temp_dir();
+        let src = root.join("src/a.txt");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(&src, b"new").unwrap();
+        let target = dst_dir.join("renamed.txt");
+        fs::write(&target, b"old").unwrap();
+
+        let (_, _, _, records, _) = do_transfer(
+            &[src.clone()],
+            &dst_dir,
+            &ConflictPolicy::CustomName("renamed.txt".into()),
+            false,
+            994,
+            &test_control(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let backup = records[0].backup.clone().expect("覆盖同名新名字应先备份");
+        let step = UndoStep::from_records(&records).unwrap();
+        step.apply(false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let _ = fs::remove_file(&backup);
         fs::remove_dir_all(root).unwrap();
     }
 

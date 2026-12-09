@@ -15,8 +15,8 @@ use compose::prelude::Color;
 use compose::render::{current_window, on_maximized_changed, start_window_drag};
 use compose::runtime::{mutable_state_of, remember};
 use compose::material::widgets::{
-    BareTextField, GlassOrBg, InputSelectAll, TabCallbacks, TabItem, TabMoreMode, TabPage,
-    TabPageHost, TabStrip, TabStripOptions, set_on_submit,
+    BareTextField, GlassOrBg, InputSelectAll, SplitRow, TabCallbacks, TabItem, TabMoreMode,
+    TabPage, TabPageHost, TabStrip, TabStripOptions, set_on_submit,
 };
 use std::rc::Rc;
 
@@ -173,6 +173,11 @@ fn on_hot(x: f32, y: f32) -> bool {
     })
 }
 
+/// 把节点登记成「标题行里的可点击区」：按在这些节点上不应该顺带拖动窗口。
+fn hot(ids: &[NodeRef]) {
+    hot_nodes().borrow_mut().extend_from_slice(ids);
+}
+
 /// 外壳根节点：五段条带 + 主体，浮层（菜单/对话框/Quick Look）挂在同一作用域。
 pub fn shell() {
     let colors = theme_colors();
@@ -266,37 +271,8 @@ fn tab_strip() {
         callbacks,
         tab_ids: Some(tab_nodes()),
         hot_nodes: Some(hot_nodes()),
-        leading: Some(Rc::new(|| {
-            let back = ctl::icon_button(IconName::ChevronLeft, 30.0, state::can_back(), || {
-                dispatch(Intent::Back)
-            });
-            let fwd = ctl::icon_button(IconName::ChevronRight, 30.0, state::can_forward(), || {
-                dispatch(Intent::Forward)
-            });
-            let up = ctl::icon_button(IconName::ChevronUp, 30.0, state::can_up(), || {
-                dispatch(Intent::Up)
-            });
-            {
-                let node = back.clone();
-                back.borrow_mut().on_secondary_click = Some(Box::new(move || {
-                    let sections = history_menu(state::back_paths());
-                    if !sections.is_empty() {
-                        menu::open_below(node.clone(), sections);
-                    }
-                }));
-            }
-            {
-                let node = fwd.clone();
-                fwd.borrow_mut().on_secondary_click = Some(Box::new(move || {
-                    let sections = history_menu(state::forward_paths());
-                    if !sections.is_empty() {
-                        menu::open_below(node.clone(), sections);
-                    }
-                }));
-            }
-            hot(&[back, fwd, up]);
-            Spacer(Modifier::new().width(6.0));
-        })),
+        // 返回 / 前进 / 向上已移到地址栏左侧；标题栏左侧留白可供拖动窗口。
+        leading: None,
         trailing: Some(Rc::new(|| caption_buttons())),
         more: TabMoreMode::Always,
         more_icon: IconName::ChevronDown,
@@ -336,11 +312,6 @@ fn hot_nodes() -> Rc<std::cell::RefCell<Vec<NodeRef>>> {
         c.get_or_insert_with(|| Rc::new(std::cell::RefCell::new(Vec::new())))
             .clone()
     })
-}
-
-/// 把节点登记成「标题行里的可点击区」：按在这些节点上不应该顺带拖动窗口。
-fn hot(ids: &[NodeRef]) {
-    hot_nodes().borrow_mut().extend_from_slice(ids);
 }
 
 /// 自绘窗口按钮：最小化 / 最大化(还原) / 关闭，各 46×40，关闭键贴右上角。
@@ -573,6 +544,55 @@ fn anchored_button(
 
 // ══════════════════════════════ 地址栏 ══════════════════════════════
 
+/// 返回 / 前进 / 向上：从标题栏移到这里，前进后退保留右键历史菜单。
+fn nav_buttons() {
+    Row(
+        Modifier::new(),
+        Arrangement::Start,
+        CrossAxisAlignment::Center,
+        || {
+            let back = ctl::icon_button(IconName::ChevronLeft, 30.0, state::can_back(), || {
+                dispatch(Intent::Back)
+            });
+            let fwd = ctl::icon_button(IconName::ChevronRight, 30.0, state::can_forward(), || {
+                dispatch(Intent::Forward)
+            });
+            ctl::icon_button(IconName::ChevronUp, 30.0, state::can_up(), || {
+                dispatch(Intent::Up)
+            });
+            {
+                let node = back.clone();
+                back.borrow_mut().on_secondary_click = Some(Box::new(move || {
+                    let sections = history_menu(state::back_paths());
+                    if !sections.is_empty() {
+                        menu::open_below(node.clone(), sections);
+                    }
+                }));
+            }
+            {
+                let node = fwd.clone();
+                fwd.borrow_mut().on_secondary_click = Some(Box::new(move || {
+                    let sections = history_menu(state::forward_paths());
+                    if !sections.is_empty() {
+                        menu::open_below(node.clone(), sections);
+                    }
+                }));
+            }
+        },
+    );
+}
+
+/// 地址栏左侧的快捷跳转按钮：只显示图标，字形沿用侧栏树节点。
+fn jump_button(glyph: Glyph, on_click: impl FnMut() + 'static) -> NodeRef {
+    ctl::pressable(
+        Modifier::new().size(30.0, 30.0),
+        4.0,
+        true,
+        on_click,
+        move || icons::entry_icon(glyph, 18.0, Modifier::new()),
+    )
+}
+
 fn address_bar() {
     let colors = theme_colors();
     let dark = colors.is_dark();
@@ -590,6 +610,15 @@ fn address_bar() {
         Arrangement::Start,
         CrossAxisAlignment::Center,
         move || {
+            nav_buttons();
+            ctl::vdiv(16.0);
+            jump_button(Glyph::Home, || {
+                dispatch(Intent::Navigate(places::home_path()));
+            });
+            jump_button(Glyph::Computer, || {
+                dispatch(Intent::Navigate(PathBuf::from(places::THIS_PC)));
+            });
+            Spacer(Modifier::new().width(6.0));
             let box_id = add_node(
                 Policy::Box(Alignment::CenterStart),
                 GlassOrBg(
@@ -647,8 +676,9 @@ fn breadcrumbs() {
     let body = theme::body(colors.on_surface);
     let w_of = |l: &str| (theme::text_width(l, &body) + 10.0).min(320.0);
     let (vw, _) = viewport_size();
-    // 地址行左右内边距 8+8、搜索框 220 + 间隔 6、地址框自身内边距 6+6。
-    let avail = (vw - 254.0).max(220.0);
+    // 地址行左右内边距 8+8、导航按钮 30*3 + 竖线 16、主页/计算机 30*2 + 间隔 6、
+    // 搜索框 220 + 间隔 6、地址框自身内边距 6+6。
+    let avail = (vw - 436.0).max(220.0);
     const SEP: f32 = 13.0;
     let total: f32 = crumbs.iter().map(|(l, _)| w_of(l)).sum::<f32>() + (n - 1) as f32 * SEP;
     let mut first = 0usize;
@@ -859,50 +889,41 @@ fn history_menu(paths: Vec<PathBuf>) -> Vec<Vec<menu::MItem>> {
 // ══════════════════════════════ 主体 ══════════════════════════════
 
 fn body() {
-    let colors = theme_colors();
+    // 初始比例按常见窗口宽换算：侧栏约 210px，预览约 300px。
+    const SIDEBAR_RATIO: f32 = 0.17;
+    const LIST_RATIO: f32 = 0.70;
     let show_preview = state::preview_open();
-    Row(
+    SplitRow(
         Modifier::new().fill_max_width().weight(1.0, true),
+        SIDEBAR_RATIO,
+        move || sidebar(),
+        move || {
+            if show_preview {
+                SplitRow(
+                    Modifier::new().fill_max_size(),
+                    LIST_RATIO,
+                    || list_column(),
+                    move || preview::pane(),
+                );
+            } else {
+                list_column();
+            }
+        },
+    );
+}
+
+fn list_column() {
+    Column(
+        Modifier::new().fill_max_size(),
         Arrangement::Start,
         CrossAxisAlignment::Stretch,
         move || {
-            sidebar();
-            add_node(
-                Policy::Leaf,
-                Modifier::new()
-                    .width(1.0)
-                    .fill_max_height()
-                    .background(colors.outline_variant, 0.0),
-            );
-            Box(
-                Modifier::new().weight(1.0, true),
-                Alignment::TopStart,
-                move || {
-                    Column(
-                        Modifier::new().fill_max_size(),
-                        Arrangement::Start,
-                        CrossAxisAlignment::Stretch,
-                        move || {
-                            if let Some(msg) = state::error_text() {
-                                error_bar(&msg);
-                            }
-                            list::list_area();
-                            if let Some(p) = state::progress_snapshot() {
-                                dialogs::progress_bar(&p);
-                            }
-                        },
-                    );
-                },
-            );
-            if show_preview {
-                add_node(
-                    Policy::Leaf,
-                    Modifier::new()
-                        .width(1.0)
-                        .fill_max_height()
-                        .background(colors.outline_variant, 0.0),
-                );
-                preview::pane();
+            if let Some(msg) = state::error_text() {
+                error_bar(&msg);
+            }
+            list::list_area();
+            if let Some(p) = state::progress_snapshot() {
+                dialogs::progress_bar(&p);
             }
         },
     );
@@ -917,8 +938,6 @@ fn error_bar(msg: &str) {
         (Color::hex(0xFDE7E9), Color::hex(0x9D232C))
     };
     let text = msg.to_string();
-    let (vw, _) = viewport_size();
-    let avail = (vw - theme::SIDEBAR_W - 90.0).max(160.0);
     Row(
         Modifier::new()
             .fill_max_width()
@@ -929,12 +948,12 @@ fn error_bar(msg: &str) {
         CrossAxisAlignment::Center,
         move || {
             icon(IconName::Warning, 14.0, fg, Modifier::new());
-            ctl::clip_text(
+            ctl::clip_text_flex(
                 &text,
                 theme::body(fg),
-                avail,
                 0,
                 Modifier::new()
+                    .weight(1.0, true)
                     .height(26.0)
                     .padding_ltrb(8.0, 0.0, 0.0, 0.0),
             );
@@ -953,7 +972,7 @@ fn sidebar() {
     Column(
         GlassOrBg(
             Modifier::new()
-                .width(theme::SIDEBAR_W)
+                .fill_max_width()
                 .fill_max_height()
                 .padding_ltrb(6.0, 6.0, 6.0, 6.0)
                 .VerticalScroll(),
@@ -1200,24 +1219,25 @@ fn tree_row(r: &TreeRow) {
                 });
             }
         });
-        ctl::clip_text(
+        ctl::clip_text_flex(
             &l,
             theme::body(colors.on_surface),
-            (theme::SIDEBAR_W - indent - 54.0).max(30.0),
             0,
-            Modifier::new().padding_ltrb(15.0, 0.0, 0.0, 0.0),
+            Modifier::new()
+                .weight(1.0, true)
+                .padding_ltrb(15.0, 0.0, 0.0, 0.0),
         );
     });
 }
 
 fn group_label(text: &str) {
     let colors = theme_colors();
-    ctl::clip_text(
+    ctl::clip_text_flex(
         text,
         theme::caption(colors.on_surface_variant),
-        theme::SIDEBAR_W - 30.0,
         0,
         Modifier::new()
+            .fill_max_width()
             .height(22.0)
             .padding_ltrb(8.0, 0.0, 0.0, 0.0),
     );
@@ -1281,12 +1301,13 @@ fn side_item(label: &str, glyph: Glyph, path: &PathBuf, active: bool) {
     }
     with_content_scope(id, move || {
         icons::entry_icon(glyph, 17.0, Modifier::new());
-        ctl::clip_text(
+        ctl::clip_text_flex(
             &l,
             theme::body(colors.on_surface),
-            theme::SIDEBAR_W - 46.0,
             0,
-            Modifier::new().padding_ltrb(9.0, 0.0, 0.0, 0.0),
+            Modifier::new()
+                .weight(1.0, true)
+                .padding_ltrb(9.0, 0.0, 0.0, 0.0),
         );
     });
 }
@@ -1394,5 +1415,95 @@ mod tests {
 
         TREE_NODES.with(|v| v.borrow_mut().clear());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn split_row_dividers_drag_in_nested_container() {
+        let _guard = state::UI_TEST_LOCK.lock().unwrap();
+        let root = create_root_node(Alignment::TopStart);
+        let comp = Composition::new(root.clone());
+        let left = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = left.clone();
+        comp.set_content(move || {
+            let sink = sink.clone();
+            sink.borrow_mut().clear();
+            // 模拟标签页容器偏移：splitter 父节点 x=120，检验绝对坐标换算。
+            Box(
+                Modifier::new()
+                    .padding_ltrb(120.0, 0.0, 0.0, 0.0)
+                    .fill_max_size(),
+                Alignment::TopStart,
+                move || {
+                    let sink = sink.clone();
+                    SplitRow(
+                        Modifier::new().fill_max_width().height(200.0),
+                        0.25,
+                        move || {
+                            let id = compose::layout::BoxNode(
+                                Modifier::new().fill_max_size(),
+                                || {},
+                            );
+                            sink.borrow_mut().push(id);
+                        },
+                        || {},
+                    );
+                },
+            );
+        });
+        perform_layout(root.clone(), Constraints::tight(1000.0, 200.0));
+        advance_frame(1.0 / 60.0);
+        Recomposer::recompose_pending();
+        perform_layout(root.clone(), Constraints::tight(1000.0, 200.0));
+
+        fn find_grab(node: compose::layout::NodeRef) -> Option<compose::layout::NodeRef> {
+            if node.borrow().on_press.is_some() {
+                return Some(node);
+            }
+            let kids = node.borrow().children.clone();
+            kids.into_iter().find_map(find_grab)
+        }
+        let divider = find_grab(root.clone()).expect("应能找到分隔条");
+        let (dx, dy, dw, dh) = compose::layout::node_abs_rect(divider.clone());
+        let px = dx + dw * 0.5;
+        let py = dy + dh * 0.5;
+        compose::layout::set_last_pointer_global(px, py);
+        compose::layout::dispatch_press_down(divider, px, py);
+
+        let mx = 120.0 + 880.0 * 0.5;
+        let target = compose::layout::hit_test(root.clone(), mx, py)
+            .map(|(t, _, _)| t)
+            .unwrap_or_else(|| root.clone());
+        assert!(!compose::gesture::dispatch_pointer_move(target, mx, py));
+        assert!(compose::layout::drag_move_global(mx, py));
+        advance_frame(1.0 / 60.0);
+        Recomposer::recompose_pending();
+        perform_layout(root.clone(), Constraints::tight(1000.0, 200.0));
+
+        let panes = left.borrow();
+        let newest = panes.last().expect("应有重组后的窗格");
+        let (_x, _y, w, _h) = compose::layout::node_abs_rect(newest.clone());
+        assert!((420.0..470.0).contains(&w), "嵌套后应按绝对坐标换算，实际 {w}");
+    }
+
+    #[test]
+    fn address_bar_has_navigation_and_jump_buttons() {
+        let _guard = state::UI_TEST_LOCK.lock().unwrap();
+        let root = create_root_node(Alignment::TopStart);
+        let comp = Composition::new(root.clone());
+        comp.set_content(|| address_bar());
+        perform_layout(root.clone(), Constraints::tight(1000.0, 60.0));
+        advance_frame(1.0 / 60.0);
+        Recomposer::recompose_pending();
+        perform_layout(root.clone(), Constraints::tight(1000.0, 60.0));
+
+        fn clickable_count(node: compose::layout::NodeRef) -> usize {
+            let own = usize::from(node.borrow().on_click.is_some());
+            let kids = node.borrow().children.clone();
+            own + kids.into_iter().map(clickable_count).sum::<usize>()
+        }
+        assert!(
+            clickable_count(root.clone()) >= 6,
+            "地址栏应含返回/前进/向上/主页/计算机等可点击按钮"
+        );
     }
 }

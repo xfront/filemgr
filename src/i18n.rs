@@ -164,6 +164,22 @@ const EN_US: &[(&str, &str)] = &[
     ("跳过(S)", "Skip(S)"),
     ("就地复制(U)", "Copy in place(U)"),
     ("目标文件夹", "Destination folder"),
+    ("基本信息", "General"),
+    ("详细信息", "Details"),
+    ("卷信息", "Volume"),
+    ("复制路径", "Copy path"),
+    ("正在计算…", "Calculating…"),
+    ("压缩包内容", "Archive contents"),
+    ("正在解析压缩包…", "Reading archive…"),
+    ("压缩包超过 100MB，未预览内容", "Archive over 100 MB; preview skipped"),
+    ("暂不支持该压缩包预览", "Archive preview is not supported"),
+    ("仅显示前 20000 项", "Showing first 20000 entries"),
+    ("仅显示前 200 项", "Showing first 200 entries"),
+    ("未找到可用的 7z 工具", "No usable 7z tool found"),
+    ("正在生成预览…", "Generating preview…"),
+    ("剩余", "Remaining"),
+    ("包含", "Contains"),
+    ("个文件", "files"),
 ];
 
 fn lang_dir() -> PathBuf {

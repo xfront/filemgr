@@ -330,6 +330,8 @@ pub struct Progress {
     pub current: String,
     /// 用户点了暂停：后台停在当前分块边界，点继续才恢复。
     pub paused: bool,
+    /// 开始时的挂钟毫秒，用于对话框里估算速度和剩余时间。
+    pub started_ms: i64,
 }
 
 /// “打开方式”对话框快照：目标文件、候选程序与用户当前选择。
@@ -884,9 +886,45 @@ pub struct PreviewMeta {
 
 static PREVIEW_META: MainLazy<RefCell<Option<PreviewMeta>>> = MainLazy::new(|| RefCell::new(None));
 static PREVIEW_DONE: MainLazy<RefCell<Option<PathBuf>>> = MainLazy::new(|| RefCell::new(None));
+static ARCHIVE_PREVIEW: MainLazy<RefCell<Option<crate::fs::archive::ArchivePreview>>> =
+    MainLazy::new(|| RefCell::new(None));
 
 pub fn preview_meta() -> Option<PreviewMeta> {
     PREVIEW_META.with(|p| p.borrow().clone())
+}
+
+/// 压缩包结构只属于预览缓存，挂在焦点路径上，过期结果由 UI 比对路径丢弃。
+pub fn archive_preview() -> Option<crate::fs::archive::ArchivePreview> {
+    ARCHIVE_PREVIEW.with(|p| p.borrow().clone())
+}
+
+/// 压缩包树里展开的节点，按「压缩包路径 + 节点相对路径」存，切文件就清掉。
+static ARCHIVE_EXPANDED: MainLazy<RefCell<HashSet<(PathBuf, String)>>> =
+    MainLazy::new(|| RefCell::new(HashSet::new()));
+
+pub fn archive_node_expanded(archive: &Path, node: &str) -> bool {
+    ARCHIVE_EXPANDED.with(|e| e.borrow().contains(&(archive.to_path_buf(), node.to_string())))
+}
+
+pub fn toggle_archive_node(archive: &Path, node: String) {
+    let key = (archive.to_path_buf(), node);
+    ARCHIVE_EXPANDED.with(|e| {
+        let mut e = e.borrow_mut();
+        if !e.remove(&key) {
+            e.insert(key);
+        }
+    });
+    bump();
+}
+
+pub(crate) fn clear_archive_nodes(archive: Option<&Path>) {
+    ARCHIVE_EXPANDED.with(|e| {
+        let mut e = e.borrow_mut();
+        match archive {
+            Some(path) => e.retain(|(p, _)| p != path),
+            None => e.clear(),
+        }
+    });
 }
 
 /// 焦点项变了就刷新预览内容；文本只读一次，不会每帧重复打开文件。
@@ -906,6 +944,8 @@ pub(crate) fn sync_preview() {
         return;
     }
     PREVIEW_DONE.with(|d| *d.borrow_mut() = want.clone());
+    ARCHIVE_PREVIEW.with(|a| *a.borrow_mut() = None);
+    clear_archive_nodes(None);
     let Some(path) = want else {
         PREVIEW_META.with(|p| *p.borrow_mut() = None);
         return;
@@ -916,21 +956,70 @@ pub(crate) fn sync_preview() {
         return;
     };
     let kind = crate::ui::icons::glyph_for(&e);
-    let picture = kind == crate::fs::entry::Glyph::Picture && !e.is_dir;
+    if !e.is_dir {
+        crate::fs::preview::start(e.path.clone());
+    }
     let meta = PreviewMeta {
         path: e.path.clone(),
         kind,
         type_name: e.type_name(),
         size_text: crate::fs::format::human_size(e.size, e.is_dir),
         mtime: e.mtime_ms,
-        image: picture.then(|| e.path.clone()),
-        text: if e.is_dir || picture {
+        image: None,
+        text: if e.is_dir {
             None
         } else {
-            Some(read_snippet(&e.path))
+            Some("正在生成预览…".to_string())
         },
     };
     PREVIEW_META.with(|p| *p.borrow_mut() = Some(meta));
+    bump();
+}
+
+/// 后台 Provider 回执落到视图缓存；过期路径直接丢弃。
+pub(crate) fn apply_preview_data(path: &Path, data: crate::fs::preview::PreviewData) {
+    let current = PREVIEW_META.with(|p| p.borrow().as_ref().map(|m| m.path.clone()));
+    if current.as_deref() != Some(path) {
+        return;
+    }
+    use crate::fs::preview::PreviewData;
+    match data {
+        PreviewData::Text { text } => {
+            PREVIEW_META.with(|p| {
+                if let Some(m) = p.borrow_mut().as_mut() {
+                    m.text = Some(text);
+                    m.image = None;
+                }
+            });
+            ARCHIVE_PREVIEW.with(|a| *a.borrow_mut() = None);
+        }
+        PreviewData::Image { path } => {
+            PREVIEW_META.with(|p| {
+                if let Some(m) = p.borrow_mut().as_mut() {
+                    m.image = Some(path);
+                    m.text = None;
+                }
+            });
+        }
+        PreviewData::Archive { preview } => {
+            PREVIEW_META.with(|p| {
+                if let Some(m) = p.borrow_mut().as_mut() {
+                    m.text = None;
+                    m.image = None;
+                }
+            });
+            ARCHIVE_PREVIEW.with(|a| *a.borrow_mut() = Some(preview));
+        }
+        PreviewData::Error { message } => {
+            let text = crate::i18n::t(&message);
+            PREVIEW_META.with(|p| {
+                if let Some(m) = p.borrow_mut().as_mut() {
+                    m.text = Some(text);
+                    m.image = None;
+                }
+            });
+        }
+    }
     bump();
 }
 
@@ -974,6 +1063,9 @@ pub struct Props {
     pub size_text: String,
     pub size_bytes: u64,
     pub is_dir: bool,
+    /// 目录内的文件数；文件为 None。统计有上限，超出时 `count_truncated` 为真。
+    pub item_count: Option<usize>,
+    pub count_truncated: bool,
     pub volume: String,
     pub free_text: String,
     pub total_text: String,
@@ -1044,11 +1136,13 @@ pub fn props_snapshot() -> Option<Props> {
             attrs.push("隐藏")
         }
     }
+    const COUNT_CAP: usize = 20000;
     let (files, bytes) = if is_dir {
-        count_tree(&path, 20000)
+        count_tree(&path, COUNT_CAP)
     } else {
         (0, md.len())
     };
+    let count_truncated = is_dir && files >= COUNT_CAP;
     let volume = places::volume_tag(&path);
     let (free, total) = places::space_of(&path).unwrap_or((0, 0));
     Some(Props {
@@ -1072,6 +1166,8 @@ pub fn props_snapshot() -> Option<Props> {
         size_text: crate::fs::format::human_size(bytes, false),
         size_bytes: bytes,
         is_dir,
+        item_count: is_dir.then_some(files),
+        count_truncated,
         volume,
         free_text: crate::fs::format::human_size(free, false),
         total_text: crate::fs::format::human_size(total, false),
@@ -1141,7 +1237,7 @@ pub fn tab_glyph(i: usize) -> crate::fs::entry::Glyph {
             if is_home(&p) {
                 Glyph::Home
             } else if is_this_pc(&p) {
-                Glyph::Drive
+                Glyph::Computer
             } else if let Some((kf, _)) = places::quick_access()
                 .into_iter()
                 .find(|(_, q)| places::same_path(q, &p))
@@ -1528,4 +1624,23 @@ pub fn is_cut(path: &Path) -> bool {
 
 pub fn row_is_selected_path(path: &Path) -> bool {
     peek_tab(|t| t.is_selected(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_nodes_toggle_per_archive() {
+        let _guard = UI_TEST_LOCK.lock().unwrap();
+        clear_archive_nodes(None);
+        let a = Path::new("/tmp/a.zip");
+        let b = Path::new("/tmp/b.zip");
+        assert!(!archive_node_expanded(a, "doc"));
+        toggle_archive_node(a, "doc".into());
+        assert!(archive_node_expanded(a, "doc"));
+        assert!(!archive_node_expanded(b, "doc"));
+        clear_archive_nodes(Some(a));
+        assert!(!archive_node_expanded(a, "doc"));
+    }
 }

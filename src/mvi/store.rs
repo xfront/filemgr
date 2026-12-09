@@ -57,6 +57,17 @@ pub fn pump() {
     for msg in ops::drain() {
         dispatch(msg.into());
     }
+    for msg in crate::fs::preview::drain() {
+        match msg {
+            crate::fs::preview::Msg::Ready { path, data } => match data {
+                Ok(data) => state::apply_preview_data(&path, data),
+                Err(message) => state::apply_preview_data(
+                    &path,
+                    crate::fs::preview::PreviewData::Error { message },
+                ),
+            },
+        }
+    }
     // 文本框是平台控件，内容只能在帧里读回来——读到了用户改动就转成意图。
     if let Some(q) = state::sync_search_field() {
         dispatch(Intent::Query(q));
@@ -268,6 +279,12 @@ fn run(effect: Effect) {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(2800));
                 compose::runtime::post_to_main(move || dispatch(Intent::ToastExpired { seq }));
+            });
+        }
+        Effect::DeferTransferFinished { intent, delay_ms } => {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                compose::runtime::post_to_main(move || dispatch(*intent));
             });
         }
         Effect::WakeFrames => compose::async_rt::wake_main(),

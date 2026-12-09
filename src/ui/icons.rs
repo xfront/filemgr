@@ -91,6 +91,7 @@ pub fn draw(b: &mut DrawBuilder, x: f32, y: f32, w: f32, h: f32, g: Glyph, color
         Glyph::Disk => disc(b, ox, oy, s),
         Glyph::Home => home(b, ox, oy, s),
         Glyph::Desktop => desktop(b, ox, oy, s),
+        Glyph::Computer => computer(b, ox, oy, s),
         Glyph::Download => download(b, ox, oy, s),
         Glyph::Trash => trash(b, ox, oy, s),
         Glyph::Document => doc(b, ox, oy, s, 0x5A7CB8, "DOC"),
@@ -252,6 +253,17 @@ fn desktop(b: &mut DrawBuilder, x: f32, y: f32, s: f32) {
         frame,
     );
     b.fill_rect(x + s * 0.22, y + s * 0.78, s * 0.56, s * 0.06, frame);
+}
+
+/// 此电脑：显示器 + 立式主机，与「桌面」的纯显示器区分开。
+fn computer(b: &mut DrawBuilder, x: f32, y: f32, s: f32) {
+    let frame = Color::hex(0x7A828C);
+    b.fill_rrect(x + s * 0.06, y + s * 0.14, s * 0.62, s * 0.44, s * 0.05, frame);
+    b.fill_rect(x + s * 0.10, y + s * 0.18, s * 0.54, s * 0.34, Color::hex(0x4FA3E3));
+    b.fill_rect(x + s * 0.32, y + s * 0.58, s * 0.08, s * 0.11, frame);
+    b.fill_rrect(x + s * 0.22, y + s * 0.69, s * 0.28, s * 0.05, s * 0.02, frame);
+    b.fill_rrect(x + s * 0.74, y + s * 0.40, s * 0.20, s * 0.44, s * 0.04, frame);
+    b.fill_circle(x + s * 0.84, y + s * 0.46, s * 0.025, Color::hex(0x4CC2FF));
 }
 
 fn download(b: &mut DrawBuilder, x: f32, y: f32, s: f32) {
@@ -507,6 +519,37 @@ mod tests {
         assert!(
             !cmds.iter().any(|c| matches!(c, DrawCmd::FillRRect { .. })),
             "光盘不该再画硬盘机身：{cmds:?}"
+        );
+    }
+
+    #[test]
+    fn computer_glyph_draws_monitor_and_tower() {
+        use compose::foundation::Constraints;
+        use compose::layout::{
+            Alignment, DrawCmd, Policy, add_node, create_root_node, draw_tree, perform_layout,
+        };
+        use compose::runtime::{Composition, Recomposer, advance_frame};
+
+        let root = create_root_node(Alignment::TopStart);
+        let comp = Composition::new(root.clone());
+        comp.set_content(|| {
+            let id = add_node(Policy::Leaf, Modifier::new().size(64.0, 64.0));
+            id.borrow_mut().draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, w, h| {
+                draw(b, x, y, w, h, Glyph::Computer, ColorScheme::light());
+            }));
+        });
+        perform_layout(root.clone(), Constraints::tight(64.0, 64.0));
+        advance_frame(1.0 / 60.0);
+        Recomposer::recompose_pending();
+        let cmds = draw_tree(root);
+        let rrects = cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillRRect { .. }))
+            .count();
+        assert!(rrects >= 3, "计算机应画出显示器/底座/主机：{cmds:?}");
+        assert!(
+            cmds.iter().any(|c| matches!(c, DrawCmd::FillCircle { .. })),
+            "主机应有电源指示灯：{cmds:?}"
         );
     }
 

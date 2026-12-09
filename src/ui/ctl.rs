@@ -185,6 +185,28 @@ pub fn clip_text(text: &str, style: TextStyle, w: f32, align: u8, modifier: Modi
     id
 }
 
+/// 自适应单行文本：宽度由布局分配，绘制时按实际宽度折成省略号。
+/// 用于可拖动分割面板内部，文字随面板宽度变化。
+pub fn clip_text_flex(text: &str, style: TextStyle, align: u8, modifier: Modifier) -> NodeRef {
+    let t = text.to_string();
+    let id = add_node(Policy::Leaf, modifier);
+    id.borrow_mut().draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, dw, h| {
+        let w = dw.max(1.0);
+        let shown = theme::ellipsize(&t, &style, w);
+        let tw = theme::text_width(&shown, &style);
+        let lh = theme::line_height(&style);
+        let th = style.size.value();
+        let ty = y + (h - lh) * 0.5;
+        let tx = match align {
+            1 => x + (w - tw).max(0.0) * 0.5,
+            2 => x + (w - tw).max(0.0),
+            _ => x,
+        };
+        b.draw_text(tx, ty, &shown, &style, w.max(th));
+    }));
+    id
+}
+
 /// 1px 竖线（工具条分组）。
 pub fn vdiv(height: f32) {
     let colors = theme_colors();

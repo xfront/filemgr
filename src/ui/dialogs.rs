@@ -1,10 +1,10 @@
 //! 对话框层：属性、冲突、永久删除确认、进度与 Toast。
 //!
-//! 不用库里的 `Dialog`：它依赖锚点节点定位。这里统一用 `Overlay` + 自绘卡片，
-//! 且只在有浮层打开时组合内容。
+//! 模态对话框用 compose 的 `DialogWithTitle`：桌面端由框架开原生窗口，
+//! 标题栏拖动和关闭按钮都由框架提供；非模态进度浮层继续用 `DialogEx`。
 
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use compose::layout::{
     Alignment, Arrangement, Box, Canvas, Clickable, Column, CrossAxisAlignment, DrawBuilder,
@@ -16,7 +16,8 @@ use compose::prelude::Color;
 use compose::runtime::{MutableState, mutable_state_of};
 use compose::ui::window::Overlay;
 use compose::material::widgets::{
-    BareTextField, DialogEx as Dialog, GlassOrBg, SelectableText, Text, set_on_submit,
+    BareTextField, DialogEx, DialogTitleAlignment, DialogWithTitle as Dialog, GlassOrBg,
+    SelectableText, Text, set_on_submit,
 };
 
 use super::{ctl, icons, theme};
@@ -31,7 +32,7 @@ const BTN_H: f32 = 32.0;
 const LABEL_W: f32 = 92.0;
 
 /// 当前打开的浮层（属性优先，其次冲突，最后永久删除确认）。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Layer {
     None,
     Props,
@@ -125,16 +126,35 @@ pub fn dialog_layer() {
     toast_layer();
 }
 
-/// 模态对话框：卡片外观和浮层生命周期都交给 compose 的 `Dialog`。
-/// 点遮罩等于按 Esc，唯一状态源仍是模型，下一次重组会按 `layer()` 复原。
-fn card(h: f32, content: impl Fn() + 'static) {
+/// 模态对话框：桌面端由 `DialogWithTitle` 开原生窗口，标题栏拖动/关闭都由框架负责。
+/// 关闭由调用方的 `on_dismiss` 回投；测试里没有窗口上下文，仍走浮层以便验证内容绘制。
+fn modal(
+    title: String,
+    open: bool,
+    h: f32,
+    on_dismiss: impl Fn() + 'static,
+    content: impl Fn() + 'static,
+) {
+    #[cfg(test)]
+    {
+        let _ = title;
+        DialogEx(open, on_dismiss, true, card_modifier(h), content);
+    }
+    #[cfg(not(test))]
     Dialog(
+        open,
+        title,
+        DialogTitleAlignment::Start,
+        CARD_W,
+        h,
         true,
-        || dispatch(Intent::Escape),
-        true,
-        card_modifier(h),
+        on_dismiss,
         content,
     );
+}
+
+fn card(title: String, h: f32, content: impl Fn() + 'static) {
+    modal(title, true, h, || dispatch(Intent::Escape), content);
 }
 
 fn card_modifier(h: f32) -> Modifier {
@@ -150,28 +170,33 @@ fn card_modifier(h: f32) -> Modifier {
     .clip(theme::R_CARD)
 }
 
-fn heading(title: String, sub: String) {
+/// 标题交给 `DialogWithTitle` 后，内容顶部只保留一行补充说明。
+fn dialog_sub(sub: String) {
+    if sub.is_empty() {
+        return;
+    }
     let colors = theme_colors();
-    Column(
+    Text(
+        &sub,
+        theme::caption(colors.on_surface_variant),
         Modifier::new()
             .fill_max_width()
-            .padding_ltrb(22.0, 18.0, 22.0, 4.0),
-        Arrangement::Start,
-        CrossAxisAlignment::Start,
-        move || {
-            Text(&title, theme::subtitle(colors.on_surface), Modifier::new());
-            if !sub.is_empty() {
-                Text(
-                    &sub,
-                    theme::caption(colors.on_surface_variant),
-                    Modifier::new().padding_ltrb(0.0, 4.0, 0.0, 0.0),
-                );
-            }
-        },
+            .padding_ltrb(22.0, 8.0, 22.0, 4.0),
     );
 }
 
 /// 「标签 — 值」一行。
+fn group_label(text: String) {
+    let colors = theme_colors();
+    Text(
+        &text,
+        theme::caption(colors.primary),
+        Modifier::new()
+            .fill_max_width()
+            .padding_ltrb(22.0, 10.0, 22.0, 2.0),
+    );
+}
+
 fn kv(label: String, value: String, selectable: bool) {
     let colors = theme_colors();
     Row(
@@ -251,62 +276,90 @@ fn props_card() {
     let colors = theme_colors();
     let title = p.title.clone();
     let glyph = icons::glyph_for_path(&p.path, p.is_dir);
-    let type_text = p.type_text.clone();
+    let type_text = if p.count_truncated {
+        format!("{}（仅统计前 20000 项）", p.type_text)
+    } else {
+        p.type_text.clone()
+    };
     let location = p
         .path
         .parent()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.volume.clone());
-    let mut rows: Vec<(String, String)> = vec![
+    let mut basic_rows: Vec<(String, String)> = vec![
         (t("位置"), location),
         (
             t("大小"),
             format!("{}（{} 字节）", p.size_text, p.size_bytes),
         ),
+    ];
+    if let Some(n) = p.item_count {
+        basic_rows.push((
+            t("包含"),
+            format!("{} {}", n, t("个文件")),
+        ));
+    }
+    basic_rows.push((t("属性"), p.attrs.clone()));
+    let detail_rows: Vec<(String, String)> = vec![
         (t("创建时间"), p.created.clone()),
         (t("修改时间"), p.modified.clone()),
         (t("访问时间"), p.accessed.clone()),
-        (t("属性"), p.attrs.clone()),
         (t("所有者"), p.owner.clone()),
         (t("权限"), p.permissions.clone()),
         (t("完整路径"), p.full_path.clone()),
     ];
+    let mut volume_rows: Vec<(String, String)> = Vec::new();
     if p.total_bytes > 0 {
-        rows.push((
+        volume_rows.push((
             t("卷"),
             format!("{} · {} 可用，共 {}", p.volume, p.free_text, p.total_text),
         ));
     }
-    card(440.0, move || {
-        let title = title.clone();
+    let full_path = p.full_path.clone();
+    card(title, 560.0, move || {
         let type_text = type_text.clone();
-        let rows = rows.clone();
+        let basic_rows = basic_rows.clone();
+        let detail_rows = detail_rows.clone();
+        let volume_rows = volume_rows.clone();
+        let full_path = full_path.clone();
         Column(
             Modifier::new().fill_max_size(),
             Arrangement::Start,
             CrossAxisAlignment::Stretch,
             move || {
+                let full_path = full_path.clone();
                 let type_text = type_text.clone();
-                heading(title.clone(), t("属性"));
+                dialog_sub(t("属性"));
                 Row(
                     Modifier::new()
                         .fill_max_width()
-                        .padding_ltrb(22.0, 4.0, 22.0, 8.0),
+                        .padding_ltrb(22.0, 4.0, 22.0, 10.0),
                     Arrangement::Start,
                     CrossAxisAlignment::Center,
                     move || {
                         let type_text = type_text.clone();
-                        icons::entry_icon(glyph, 30.0, Modifier::new());
+                        icons::entry_icon(glyph, 48.0, Modifier::new());
                         Text(
                             type_text,
                             theme::body(colors.on_surface_variant),
-                            Modifier::new().padding_ltrb(10.0, 0.0, 0.0, 0.0),
+                            Modifier::new().padding_ltrb(12.0, 0.0, 0.0, 0.0),
                         );
                     },
                 );
-                for (label, value) in rows.clone() {
+                group_label(t("基本信息"));
+                for (label, value) in basic_rows.clone() {
+                    kv(label, value, false);
+                }
+                group_label(t("详细信息"));
+                for (label, value) in detail_rows.clone() {
                     let selectable = label == t("完整路径");
                     kv(label, value, selectable);
+                }
+                if !volume_rows.is_empty() {
+                    group_label(t("卷信息"));
+                    for (label, value) in volume_rows.clone() {
+                        kv(label, value, false);
+                    }
                 }
                 Spacer(Modifier::new().weight(1.0, false));
                 Row(
@@ -316,6 +369,11 @@ fn props_card() {
                     Arrangement::End,
                     CrossAxisAlignment::Center,
                     move || {
+                        button(t("复制路径"), 92.0, false, {
+                            let p = full_path.clone();
+                            move || dispatch(Intent::CopyPath(Some(PathBuf::from(p.clone()))))
+                        });
+                        Spacer(Modifier::new().width(8.0));
                         button(t("确定"), 88.0, true, || {
                             dispatch(Intent::CloseProperties)
                         });
@@ -357,11 +415,10 @@ fn open_with_card() {
     let set_default = req.set_default;
     let ext = req.ext.clone();
 
-    card(460.0, move || {
+    card(title, 460.0, move || {
         let apps = apps.clone();
         let default_id = default_id.clone();
         let ext = ext.clone();
-        let title = title.clone();
         let sub = sub.clone();
         let search = search.clone();
         let first_match = first_match;
@@ -373,10 +430,9 @@ fn open_with_card() {
                 let apps = apps.clone();
                 let default_id = default_id.clone();
                 let ext = ext.clone();
-                let title = title.clone();
                 let sub = sub.clone();
                 let search = search.clone();
-                heading(title, sub);
+                dialog_sub(sub);
                 let search_box = add_node(
                     Policy::Box(Alignment::CenterStart),
                     Modifier::new()
@@ -580,18 +636,28 @@ fn open_with_app_row(app: crate::fs::open_with::OpenWithApp, selected: bool, is_
 // ══════════════════════════════ 冲突 ══════════════════════════════
 
 /// 冲突对话框里的一侧文件卡片：文档图标 + 名称 + 大小 + 上次修改时间。
-fn conflict_file_card(label: String, name: String, size: String, time: String) {
+fn conflict_file_card(
+    label: String,
+    path: PathBuf,
+    size: String,
+    time: String,
+    is_dir: bool,
+) {
     let colors = theme_colors();
+    let glyph = icons::glyph_for_path(&path, is_dir);
+    let name = file_label(&path);
+    let full = path.to_string_lossy().into_owned();
     Box(
         Modifier::new()
             .fill_max_width()
-            .height(76.0)
+            .height(92.0)
             .background(colors.surface_container, 6.0)
             .padding_ltrb(10.0, 8.0, 10.0, 8.0),
         Alignment::TopStart,
         move || {
             let label = label.clone();
             let name = name.clone();
+            let full = full.clone();
             let size = size.clone();
             let time = time.clone();
             Row(
@@ -601,6 +667,7 @@ fn conflict_file_card(label: String, name: String, size: String, time: String) {
                 move || {
                     let label = label.clone();
                     let name = name.clone();
+                    let full = full.clone();
                     let size = size.clone();
                     let time = time.clone();
                     Box(
@@ -610,7 +677,7 @@ fn conflict_file_card(label: String, name: String, size: String, time: String) {
                             .border(1.0, colors.outline_variant, 4.0),
                         Alignment::Center,
                         move || {
-                            icon(IconName::File, 30.0, colors.on_surface_variant, Modifier::new());
+                            icons::entry_icon(glyph, 30.0, Modifier::new());
                         },
                     );
                     Spacer(Modifier::new().width(12.0));
@@ -637,6 +704,13 @@ fn conflict_file_card(label: String, name: String, size: String, time: String) {
                                 theme::caption(colors.on_surface_variant),
                                 Modifier::new().padding_ltrb(0.0, 2.0, 0.0, 0.0),
                             );
+                            ctl::clip_text(
+                                &full,
+                                theme::caption(colors.on_surface_variant),
+                                280.0,
+                                0,
+                                Modifier::new().padding_ltrb(0.0, 1.0, 0.0, 0.0),
+                            );
                         },
                     );
                 },
@@ -647,7 +721,6 @@ fn conflict_file_card(label: String, name: String, size: String, time: String) {
 
 fn conflict_card() {
     let colors = theme_colors();
-    let dark = colors.is_dark();
     let items = state::conflict_entries();
     let Some((src, dst)) = items.first().cloned() else {
         return;
@@ -658,14 +731,22 @@ fn conflict_card() {
         .unwrap_or_else(|| t("目标文件夹"));
     let target_name = file_label(&dst);
     let title = format!("{} \"{}\" {}", t("替换"), target_name, t("文件？"));
+    let batch = if items.len() > 1 {
+        format!(" · {}/{}", 1, items.len())
+    } else {
+        String::new()
+    };
     let desc = format!(
-        "\"{}\"{}。{}",
+        "\"{}\"{}。{}{}",
         dir,
         t("中已经存在一个同名的文件"),
-        t("若替换它，将覆盖其内容。")
+        t("若替换它，将覆盖其内容。"),
+        batch
     );
     let (src_size, src_time) = conflict_parts(&src);
     let (dst_size, dst_time) = conflict_parts(&dst);
+    let src_is_dir = src.is_dir();
+    let dst_is_dir = dst.is_dir();
 
     // 每次换了一组冲突目标，就把输入框重置成目标文件名；用户清空后不再反复重置。
     let init_key = dst.to_string_lossy().into_owned();
@@ -677,11 +758,23 @@ fn conflict_card() {
     let name_st = conflict_name_st();
     let open_st = conflict_open_st();
     let apply_st = conflict_apply_all_st();
+    // 输入的名字只要在当前目标目录里还不存在，就是一次重命名，而不是替换原文件。
+    let typed = name_st.read_clone();
+    let typed_file = Path::new(&typed)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let typed_target = dst.parent().map(|dir| dir.join(&typed_file));
+    let is_rename = !typed.trim().is_empty()
+        && typed != target_name
+        && typed_target.as_ref().is_none_or(|p| !p.exists());
+    let action_label = if is_rename { t("重命名") } else { t("替换") };
 
-    card(470.0, move || {
+    card(t("文件冲突"), 560.0, move || {
         let title = title.clone();
         let desc = desc.clone();
         let src = src.clone();
+        let dst = dst.clone();
         let target_name = target_name.clone();
         let src_size = src_size.clone();
         let src_time = src_time.clone();
@@ -690,6 +783,7 @@ fn conflict_card() {
         let name_st = name_st.clone();
         let open_st = open_st.clone();
         let apply_st = apply_st.clone();
+        let action_label = action_label.clone();
         Column(
             Modifier::new().fill_max_size(),
             Arrangement::Start,
@@ -698,6 +792,7 @@ fn conflict_card() {
                 let title = title.clone();
                 let desc = desc.clone();
                 let src = src.clone();
+                let dst = dst.clone();
                 let target_name = target_name.clone();
                 let src_size = src_size.clone();
                 let src_time = src_time.clone();
@@ -706,38 +801,7 @@ fn conflict_card() {
                 let name_st = name_st.clone();
                 let open_st = open_st.clone();
                 let apply_st = apply_st.clone();
-                // 自绘标题栏：和 Linux Mint 一样在卡片顶部给一个可关闭的标题条。
-                Row(
-                    Modifier::new()
-                        .fill_max_width()
-                        .height(34.0)
-                        .background(theme::strip(dark), 0.0)
-                        .padding_ltrb(14.0, 0.0, 10.0, 0.0),
-                    Arrangement::Start,
-                    CrossAxisAlignment::Center,
-                    move || {
-                        Text(
-                            &t("文件冲突"),
-                            theme::subtitle(colors.on_surface),
-                            Modifier::new(),
-                        );
-                        Spacer(Modifier::new().weight(1.0, false));
-                        ctl::pressable(
-                            Modifier::new().size(22.0, 22.0),
-                            4.0,
-                            true,
-                            || dispatch(Intent::CancelConflict),
-                            move || {
-                                icon(
-                                    IconName::Close,
-                                    14.0,
-                                    colors.on_surface_variant,
-                                    Modifier::new(),
-                                );
-                            },
-                        );
-                    },
-                );
+                let action_label = action_label.clone();
                 Column(
                     Modifier::new()
                         .fill_max_width()
@@ -757,6 +821,7 @@ fn conflict_card() {
                         let name_st = name_st.clone();
                         let open_st = open_st.clone();
                         let apply_st = apply_st.clone();
+                        let action_label = action_label.clone();
                         Row(
                             Modifier::new().fill_max_width(),
                             Arrangement::Start,
@@ -795,16 +860,18 @@ fn conflict_card() {
                         // 下-card 是要复制过来的源文件。
                         conflict_file_card(
                             t("原文件"),
-                            target_name.clone(),
+                            dst.clone(),
                             dst_size,
                             dst_time,
+                            dst_is_dir,
                         );
                         Spacer(Modifier::new().height(8.0));
                         conflict_file_card(
                             t("替换为"),
-                            file_label(&src),
+                            src.clone(),
                             src_size.clone(),
                             src_time.clone(),
+                            src_is_dir,
                         );
 
                         Spacer(Modifier::new().height(12.0));
@@ -955,6 +1022,7 @@ fn conflict_card() {
                             Arrangement::End,
                             CrossAxisAlignment::Center,
                             move || {
+                                let action_label = action_label.clone();
                                 button(t("取消(C)"), 78.0, false, || {
                                     dispatch(Intent::CancelConflict)
                                 });
@@ -969,7 +1037,7 @@ fn conflict_card() {
                                 Spacer(Modifier::new().width(8.0));
                                 let st = name_st.clone();
                                 let original = target_name.clone();
-                                button(t("替换"), 70.0, true, move || {
+                                button(action_label, 70.0, true, move || {
                                     let typed = st.read_clone();
                                     let policy = if typed.trim().is_empty() || typed == original {
                                         ConflictPolicy::Overwrite
@@ -1026,86 +1094,119 @@ fn conflict_detail(p: &Path) -> String {
 
 fn purge_card(n: usize) {
     let colors = theme_colors();
-    card(172.0, move || {
-        Column(
-            Modifier::new().fill_max_size(),
-            Arrangement::Start,
-            CrossAxisAlignment::Stretch,
-            move || {
-                heading(
-                    format!("{} {n} {}", t("是否要永久删除这"), t("个项目？")),
-                    t("项目不进入回收站，删除后无法恢复。"),
-                );
-                Row(
-                    Modifier::new()
-                        .fill_max_width()
-                        .padding_ltrb(22.0, 8.0, 22.0, 0.0),
-                    Arrangement::Start,
-                    CrossAxisAlignment::Center,
-                    move || {
-                        icon(
-                            IconName::Delete,
-                            22.0,
-                            colors.on_surface_variant,
-                            Modifier::new(),
-                        );
-                        Text(
-                            &format!("{n} {}", t("个项目")),
-                            theme::body(colors.on_surface),
-                            Modifier::new().padding_ltrb(10.0, 0.0, 0.0, 0.0),
-                        );
-                    },
-                );
-                Spacer(Modifier::new().weight(1.0, false));
-                Row(
-                    Modifier::new()
-                        .fill_max_width()
-                        .padding_ltrb(22.0, 10.0, 22.0, 16.0),
-                    Arrangement::End,
-                    CrossAxisAlignment::Center,
-                    move || {
-                        button(t("删除"), 88.0, true, || {
-                            dispatch(Intent::AnswerPurge(true))
-                        });
-                        Spacer(Modifier::new().width(8.0));
-                        button(t("取消"), 88.0, false, || {
-                            dispatch(Intent::AnswerPurge(false))
-                        });
-                    },
-                );
-            },
-        );
-    });
+    card(
+        format!("{} {n} {}", t("是否要永久删除这"), t("个项目？")),
+        172.0,
+        move || {
+            Column(
+                Modifier::new().fill_max_size(),
+                Arrangement::Start,
+                CrossAxisAlignment::Stretch,
+                move || {
+                    dialog_sub(t("项目不进入回收站，删除后无法恢复。"));
+                    Row(
+                        Modifier::new()
+                            .fill_max_width()
+                            .padding_ltrb(22.0, 8.0, 22.0, 0.0),
+                        Arrangement::Start,
+                        CrossAxisAlignment::Center,
+                        move || {
+                            icon(
+                                IconName::Delete,
+                                22.0,
+                                colors.on_surface_variant,
+                                Modifier::new(),
+                            );
+                            Text(
+                                &format!("{n} {}", t("个项目")),
+                                theme::body(colors.on_surface),
+                                Modifier::new().padding_ltrb(10.0, 0.0, 0.0, 0.0),
+                            );
+                        },
+                    );
+                    Spacer(Modifier::new().weight(1.0, false));
+                    Row(
+                        Modifier::new()
+                            .fill_max_width()
+                            .padding_ltrb(22.0, 10.0, 22.0, 16.0),
+                        Arrangement::End,
+                        CrossAxisAlignment::Center,
+                        move || {
+                            button(t("删除"), 88.0, true, || {
+                                dispatch(Intent::AnswerPurge(true))
+                            });
+                            Spacer(Modifier::new().width(8.0));
+                            button(t("取消"), 88.0, false, || {
+                                dispatch(Intent::AnswerPurge(false))
+                            });
+                        },
+                    );
+                },
+            );
+        },
+    );
 }
 
 // ══════════════════════════════ 进度 ══════════════════════════════
 
-/// 大文件/文件夹传输的进度对话框。独立浮层，不铺遮罩也不吞点击，
-/// 后台每 4 MiB 回投一次字节数，这里只按快照重绘，不阻塞 UI。
+/// 大文件/文件夹传输的进度对话框。和其余对话框一样是模态窗口，
+/// 关闭按钮等同「中止」；后台每 4 MiB 回投一次字节数，这里只按快照重绘。
 pub fn progress_dialog() {
     let p = state::progress_state();
     let open = p.is_some();
-    // 非模态 Dialog：不铺遮罩、不吞卡片外的点击。
-    Dialog(open, || {}, false, card_modifier(220.0), move || {
+    let title = p.as_ref().map(|p| match p.kind {
+        ClipKind::Copy => t("正在复制"),
+        ClipKind::Cut => t("正在移动"),
+    }).unwrap_or_default();
+    let transfer_id = p.as_ref().map(|p| p.id);
+    let content_title = title.clone();
+    let content = move || {
         let Some(p) = p.clone() else { return };
+        let title = content_title.clone();
         let colors = theme_colors();
-        let title = match p.kind {
-            ClipKind::Copy => t("正在复制"),
-            ClipKind::Cut => t("正在移动"),
-        };
         let frac = if p.total > 0 {
             (p.done as f32 / p.total as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let pct = format!("{}%", (frac * 100.0).round() as i32);
-        let amount = t("%s / %s")
-            .replacen("%s", &crate::fs::format::human_size(p.done, false), 1)
-            .replacen("%s", &crate::fs::format::human_size(p.total, false), 1);
+        let pct = if p.total > 0 {
+            format!("{}%", (frac * 100.0).round() as i32)
+        } else {
+            t("正在计算…")
+        };
+        let amount = if p.total > 0 {
+            t("%s / %s")
+                .replacen("%s", &crate::fs::format::human_size(p.done, false), 1)
+                .replacen("%s", &crate::fs::format::human_size(p.total, false), 1)
+        } else {
+            crate::fs::format::human_size(p.done, false)
+        };
+        // started_ms=0 只出现在测试夹具里；真实传输一定有开始时刻。
+        let elapsed = if p.started_ms > 0 {
+            crate::fs::format::now_ms().saturating_sub(p.started_ms) as f64 / 1000.0
+        } else {
+            0.0
+        };
+        let valid_rate = p.done > 0 && elapsed >= 0.05;
+        let speed = if valid_rate {
+            format!("{}/s", crate::fs::format::human_size((p.done as f64 / elapsed) as u64, false))
+        } else {
+            String::new()
+        };
+        let eta = if valid_rate && p.total > p.done {
+            let remain = ((p.total - p.done) as f64 / (p.done as f64 / elapsed)).ceil() as u64;
+            format!("{} {}", t("剩余"), crate::fs::format::duration_text(remain))
+        } else {
+            String::new()
+        };
         let current = p.current.clone();
         let id = p.id;
         let paused = p.paused;
-        let status = if paused { t("已暂停") } else { String::new() };
+        let status = if paused {
+            t("已暂停")
+        } else {
+            format!("{} · {}", speed, eta)
+        };
         let acc = theme::accent(colors.is_dark());
         let track = colors.outline_variant;
                 Column(
@@ -1199,7 +1300,18 @@ pub fn progress_dialog() {
                             );
                         },
                     );
-    });
+    };
+    modal(
+        title,
+        open,
+        250.0,
+        move || {
+            if let Some(id) = transfer_id {
+                dispatch(Intent::CancelTransfer { id });
+            }
+        },
+        content,
+    );
 }
 
 /// 列表区底部的复制/移动进度条（贴在内容区，不挡视线）。
@@ -1333,6 +1445,7 @@ mod tests {
                 total: 10,
                 current: "big.iso".into(),
                 paused: false,
+                started_ms: 0,
             });
             m.quick_look = None;
         });
@@ -1378,6 +1491,7 @@ mod tests {
                 total: 10,
                 current: "big.iso".into(),
                 paused: true,
+                started_ms: 0,
             });
             m.quick_look = None;
         });
@@ -1410,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn open_with_card_draws_title_and_apps() {
+    fn open_with_card_draws_target_and_apps() {
         let _guard = state::UI_TEST_LOCK.lock().unwrap();
         let req = state::OpenWithReq {
             paths: vec![PathBuf::from("/tmp/report.txt")],
@@ -1450,9 +1564,10 @@ mod tests {
         perform_layout(root.clone(), Constraints::tight(800.0, 600.0));
         let cmds = draw_tree(root);
 
+        // 标题由 DialogWithTitle 提供；内容里应保留目标文件说明。
         assert!(cmds
             .iter()
-            .any(|c| matches!(c, DrawCmd::Text { text, .. } if text == "打开方式")));
+            .any(|c| matches!(c, DrawCmd::Text { text, .. } if text.contains("report.txt"))));
         assert!(cmds
             .iter()
             .any(|c| matches!(c, DrawCmd::Text { text, .. } if text == "文本编辑器")));
@@ -1488,6 +1603,11 @@ mod tests {
                 },
             });
         });
+        // 输入的目标目录里不存在的名字，主按钮应实时切成「重命名」。
+        CONFLICT_INIT_KEY.with(|k| {
+            *k.borrow_mut() = Some(dst.to_string_lossy().into_owned());
+        });
+        conflict_name_st().set("renamed.iso".into());
         let root = create_root_node(Alignment::TopStart);
         let comp = Composition::new(root.clone());
         comp.set_content(|| {
@@ -1528,8 +1648,37 @@ mod tests {
             texts.iter().filter(|s| s.contains("上次修改：")).count() >= 2,
             "两侧都应显示创建/修改时间: {texts:?}"
         );
+        assert!(
+            texts.contains(&"重命名"),
+            "输入未占用的新名字时主按钮应为重命名: {texts:?}"
+        );
+        let card_box = cmds
+            .iter()
+            .find_map(|c| match c {
+                DrawCmd::FillRRect { x, y, w, h, .. }
+                | DrawCmd::GlassPanel { x, y, w, h, .. }
+                    if (*w - CARD_W).abs() < 1.0 && *h >= 540.0 =>
+                {
+                    Some((*x, *y, *h))
+                }
+                _ => None,
+            })
+            .expect("冲突卡片应使用足够高度");
+        let cancel_y = cmds
+            .iter()
+            .find_map(|c| match c {
+                DrawCmd::Text { y, text, .. } if text == "取消(C)" => Some(*y),
+                _ => None,
+            })
+            .expect("应绘制底部取消按钮");
+        assert!(
+            cancel_y + 24.0 <= card_box.1 + card_box.2 - 8.0,
+            "底部按钮应完整落在卡片内: card={card_box:?} cancel_y={cancel_y}"
+        );
 
         state::with_model(|m| m.conflict = None);
+        CONFLICT_INIT_KEY.with(|k| *k.borrow_mut() = None);
+        conflict_name_st().set(String::new());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

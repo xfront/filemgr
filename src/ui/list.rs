@@ -107,6 +107,28 @@ fn current_list() -> Option<ListHandle> {
     CURRENT_LIST.with(|h| h.borrow().clone())
 }
 
+/// 最近一次有效的列表宽度。重组瞬间节点矩形可能还没刷新，这时必须沿用上一帧的值：
+/// `grid_cols` 的视口估算按 splitter 的初始比例算，用户拖过分隔条后与实际宽度不符，
+/// 于是同一块区域会在「实际宽度算出的列数」和「估算列数」之间来回跳。
+static LAST_PANE_WIDTH: MainLazy<Cell<f32>> = MainLazy::new(|| Cell::new(0.0));
+
+/// 当前列表区域的实际宽度。splitter 拖动后由上一帧布局给出。
+/// 首帧尚未布局时宽度为 0，或视图切换瞬间句柄还是旧的窄节点，都会让网格列数算成 1；
+/// 列表区不可能窄于视口的 30%，不满足就当作无值交给视口估算。
+pub fn pane_width() -> Option<f32> {
+    let (vw, _) = compose::layout::viewport_size();
+    let live = current_list()
+        .map(|h| h.rect().2)
+        .filter(|w| *w >= 100.0 && *w >= vw * 0.30);
+    if let Some(w) = live {
+        LAST_PANE_WIDTH.set(w);
+        return Some(w);
+    }
+    // 节点矩形暂不可用：用上一帧真实宽度，而不是按初始比例重估。
+    let cached = LAST_PANE_WIDTH.get();
+    (cached >= 100.0).then_some(cached)
+}
+
 /// 纯几何命中：把点所在矩形换成条目索引。列数必须来自当前视图，旧视图的列数会把
 /// 所有网格格子算成第一列。
 fn rect_items(
@@ -465,14 +487,28 @@ fn body(mode: ViewMode) {
     }
 }
 
-/// 网格一行几列：用视口宽近似列表可用宽（侧栏/预览面板固定）。
-fn grid_cols(cell_w: f32) -> usize {
-    let (vw, _) = compose::layout::viewport_size();
-    let mut avail = vw - theme::SIDEBAR_W - 44.0;
-    if state::preview_open() {
-        avail -= theme::PREVIEW_W + 2.0;
+/// 网格一行几列：优先用 splitter 分配后的列表实际宽度，首次组合再按初始比例估算。
+pub fn grid_cols(cell_w: f32) -> usize {
+    let avail = pane_width().unwrap_or_else(|| {
+        let (vw, _) = compose::layout::viewport_size();
+        let ratio = if state::preview_open() { 0.58 } else { 0.83 };
+        // 首帧视口可能还是 0；给一个保守下限，至少不会退化成 1 列。
+        (vw * ratio - 44.0).max(420.0)
+    });
+    cols_from_width(avail, cell_w)
+}
+
+fn cols_from_width(avail: f32, cell_w: f32) -> usize {
+    if cell_w <= 0.0 {
+        return 1;
     }
     ((avail / cell_w).floor() as usize).max(1)
+}
+
+/// 条目能否作为拖放源。虚拟项（此电脑的卷条目）与失效路径虽然可点击，却不参与拖放；
+/// 按下时也不能按「空白」设 ANCHOR，否则 Release 会写 SUPPRESS 把真正的打开点击吞掉。
+fn draggable_entry(entry: &FsEntry) -> bool {
+    !entry.virtual_item && entry.path.exists()
 }
 
 /// 文件列表的原始鼠标入口：先看是不是条目拖放，否则退回橡皮筋框选。
@@ -522,8 +558,7 @@ pub fn marquee_mouse(ev: &RawEvent, win_w: f32) -> bool {
             }
             let dragged_path = entry.path.clone();
             let glyph = icons::glyph_for(&entry);
-            if entry.virtual_item || !dragged_path.exists() {
-                ANCHOR.set(Some((lx, ly)));
+            if !draggable_entry(&entry) {
                 return false;
             }
             let paths = if state::row_is_selected(row) {
@@ -1418,7 +1453,7 @@ pub fn file_menu(path: &PathBuf) -> Vec<Vec<MItem>> {
     let mut tools = vec![
         MItem::new(&t("在文件资源管理器中显示"), Act::OpenExplorer),
         MItem::new(&t("在终端中打开"), Act::OpenTerminal),
-        MItem::new(&t("复制文件路径"), Act::CopyPath),
+        MItem::new(&t("复制文件路径"), Act::CopyPath).at(Some(path.clone())),
         MItem::new(&t("属性"), Act::Props)
             .hint("Alt+Enter")
             .at(Some(path.clone())),
@@ -1590,6 +1625,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pane_width_reuses_last_valid_width_when_rect_unavailable() {
+        let _guard = state::UI_TEST_LOCK.lock().unwrap();
+        CURRENT_LIST.with(|h| *h.borrow_mut() = None);
+        LAST_PANE_WIDTH.set(0.0);
+        // 从未拿到过有效宽度时仍返回 None，交给视口估算兜首帧。
+        assert_eq!(pane_width(), None);
+
+        // 记下拖过 splitter 后的真实宽度；矩形暂时不可用时必须沿用它，
+        // 否则 grid_cols 会退回初始比例估算，列数在 10/11 之间跳。
+        LAST_PANE_WIDTH.set(1000.0);
+        assert_eq!(pane_width(), Some(1000.0));
+        assert_eq!(grid_cols(96.0), cols_from_width(1000.0, 96.0));
+        LAST_PANE_WIDTH.set(0.0);
+    }
+
+    #[test]
+    fn grid_columns_from_width() {
+        // 116px 单元格：常见列表宽度约 800px 应得 6 列，不能因首帧窄宽度退化成 1 列。
+        assert_eq!(cols_from_width(800.0, 116.0), 6);
+        assert_eq!(cols_from_width(420.0, 116.0), 3);
+        assert_eq!(cols_from_width(100.0, 116.0), 1);
+        assert_eq!(cols_from_width(800.0, 0.0), 1);
+    }
+
+    #[test]
+    fn file_menu_copy_path_targets_clicked_item() {
+        let _guard = state::UI_TEST_LOCK.lock().unwrap();
+        state::with_model(|m| {
+            m.tab_mut().selected.clear();
+            m.tab_mut().search = None;
+        });
+        let path = PathBuf::from("/tmp/track.svg");
+        let sections = file_menu(&path);
+        let item = sections
+            .iter()
+            .flatten()
+            .find(|i| i.act == Act::CopyPath)
+            .expect("文件右键菜单应有复制文件路径");
+        assert_eq!(
+            item.path.as_deref(),
+            Some(path.as_path()),
+            "复制的应是右键点击的文件完整路径，而不是当前目录"
+        );
+    }
+
+    #[test]
     fn rect_items_uses_current_grid_columns() {
         // 大图标：容器宽 1057、8 列、行高 132。第二格图标中心的点必须命中索引 1；
         // 若沿用详情视图的列数 1，这里会错误地命中第 0 项（曾经的“只能选中第一个”）。
@@ -1631,6 +1712,23 @@ mod tests {
         assert!(!grid_content_hit_at(
             ViewMode::MediumIcons, 100.0, 0.0, 0.0, 50.0, 100.0, false
         ));
+    }
+
+    #[test]
+    fn virtual_volume_entry_is_not_drag_source() {
+        // 此电脑的卷条目：virtual_item=true，但 is_dir=true 且路径是真实存在的挂载点。
+        // 它必须是可点击条目，按下时又不能设框选锚点——否则 Release 写 SUPPRESS 会吞掉双击打开。
+        let vol = FsEntry::virtual_dir("root", PathBuf::from("/"), "本地磁盘");
+        assert!(vol.is_dir);
+        assert!(vol.path.exists());
+        assert!(!draggable_entry(&vol), "虚拟卷条目不可作为拖放/框选源");
+
+        let missing = FsEntry::virtual_dir(
+            "gone",
+            PathBuf::from("/nonexistent/filemgr-drag-test"),
+            "本地磁盘",
+        );
+        assert!(!draggable_entry(&missing), "失效路径不可作为拖放源");
     }
 
     #[test]

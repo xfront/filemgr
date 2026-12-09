@@ -104,6 +104,7 @@ pub enum Glyph {
     Drive,
     Home,
     Desktop,
+    Computer,
     Download,
     Trash,
     Document,

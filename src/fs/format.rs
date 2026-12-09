@@ -144,6 +144,31 @@ fn format_mtime_full_with_lang(ms: i64, lang: &str) -> String {
     }
 }
 
+/// 当前挂钟毫秒（传输进度估算速度用）。
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 秒数转成简短的剩余时间文案：`1 分 20 秒` / `45 秒`。
+pub fn duration_text(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs} 秒");
+    }
+    let (m, s) = (secs / 60, secs % 60);
+    if m < 60 {
+        if s == 0 {
+            format!("{m} 分")
+        } else {
+            format!("{m} 分 {s} 秒")
+        }
+    } else {
+        format!("{} 时 {} 分", m / 60, m % 60)
+    }
+}
+
 /// 年 / 月 / 日 / 时 / 分 / 秒（本地时区）。
 fn local_fields(ms: i64) -> (i32, u32, u32, u32, u32, u32) {
     #[cfg(windows)]

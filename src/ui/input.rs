@@ -9,7 +9,7 @@ use compose::render::current_window;
 
 use crate::mvi::{Intent, dispatch};
 use crate::state;
-use crate::ui::{menu, theme};
+use crate::ui::menu;
 
 /// 当前按住的修饰键 `(Ctrl, Shift, Alt)`。
 ///
@@ -290,12 +290,7 @@ fn on_event(ev: &RawEvent, win_w: f32) -> bool {
             true
         }
         "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {
-            let delta = match key {
-                "ArrowUp" => -1,
-                "ArrowDown" => 1,
-                "ArrowLeft" => -grid_columns().min(1),
-                _ => grid_columns(),
-            };
+            let delta = arrow_delta(key, grid_columns());
             if delta == 0 {
                 return false;
             }
@@ -307,16 +302,19 @@ fn on_event(ev: &RawEvent, win_w: f32) -> bool {
             true
         }
         "PageUp" => {
+            // reducer 里 page 会再乘 10：网格按 10 行算，详情按 10 行算。
+            let cols = grid_columns();
             dispatch(Intent::MoveFocus {
-                delta: -1,
+                delta: if cols > 0 { -cols } else { -1 },
                 extend: shift,
                 page: true,
             });
             true
         }
         "PageDown" => {
+            let cols = grid_columns();
             dispatch(Intent::MoveFocus {
-                delta: 1,
+                delta: if cols > 0 { cols } else { 1 },
                 extend: shift,
                 page: true,
             });
@@ -363,22 +361,25 @@ fn typeahead_char(key: &str) -> Option<char> {
     }
 }
 
-/// 网格视图一行几列 —— 左右键步长据此计算。
+/// 方向键步长。网格索引按行主序排：左右是相邻格（±1），上下是整行（±cols）；
+/// 详情/列表视图 cols=0，上下 ±1、左右不导航。
+fn arrow_delta(key: &str, cols: i32) -> i32 {
+    match key {
+        "ArrowUp" => if cols > 0 { -cols } else { -1 },
+        "ArrowDown" => if cols > 0 { cols } else { 1 },
+        "ArrowLeft" => if cols > 0 { -1 } else { 0 },
+        "ArrowRight" => if cols > 0 { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// 网格视图一行几列 —— 上下/翻页键步长据此计算。
 fn grid_columns() -> i32 {
     match state::view_mode() {
         state::ViewMode::Details | state::ViewMode::List => 0,
         m => {
             let (cw, _) = m.cell();
-            let (vw, _) = compose::layout::viewport_size();
-            let avail = vw
-                - theme::SIDEBAR_W
-                - 60.0
-                - if state::preview_open() {
-                    theme::PREVIEW_W
-                } else {
-                    0.0
-                };
-            ((avail / cw).floor() as i32).max(1)
+            super::list::grid_cols(cw) as i32
         }
     }
 }
@@ -386,6 +387,22 @@ fn grid_columns() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_delta_follows_grid_row_major_order() {
+        // 网格：左右相邻格，上下整行，不能把方向弄反或截断。
+        assert_eq!(arrow_delta("ArrowLeft", 10), -1);
+        assert_eq!(arrow_delta("ArrowRight", 10), 1);
+        assert_eq!(arrow_delta("ArrowUp", 10), -10);
+        assert_eq!(arrow_delta("ArrowDown", 10), 10);
+        assert_eq!(arrow_delta("ArrowUp", 11), -11);
+        assert_eq!(arrow_delta("ArrowDown", 11), 11);
+        // 详情/列表：上下逐行，左右不导航。
+        assert_eq!(arrow_delta("ArrowUp", 0), -1);
+        assert_eq!(arrow_delta("ArrowDown", 0), 1);
+        assert_eq!(arrow_delta("ArrowLeft", 0), 0);
+        assert_eq!(arrow_delta("ArrowRight", 0), 0);
+    }
 
     #[test]
     fn typeahead_ignores_named_modifier_keys() {

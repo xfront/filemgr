@@ -23,6 +23,9 @@ use crate::state::{
 use super::intent::PendingOp;
 use super::{Effect, Intent};
 
+/// 传输可能在一个帧内完成；让进度模态框至少可见这么久，避免刚开就消失。
+const MIN_PROGRESS_VISIBLE_MS: i64 = 600;
+
 /// 唯一入口：改模型，返回效果。
 pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
     // 只有键盘导航要主动滚动；鼠标点选/框选的行本就在视口内，别让自动滚动把列表拽走。
@@ -1226,6 +1229,7 @@ fn transfer(m: &mut Model, op: PendingOp, policy: ConflictPolicy) -> Vec<Effect>
         total: 0,
         current: String::new(),
         paused: false,
+        started_ms: crate::fs::format::now_ms(),
     });
     touch(m);
     vec![Effect::Transfer {
@@ -1338,6 +1342,23 @@ fn transfer_finished(
     let Some(progress) = m.progress.as_ref().filter(|p| p.id == id).cloned() else {
         return Vec::new();
     };
+    // 小文件可能在一帧内传完；先把进度框留住，到点再把同一条回执重新送进门。
+    // 用户主动中止时不等待：中止就是「立刻关掉进度框」。
+    let elapsed_ms = crate::fs::format::now_ms().saturating_sub(progress.started_ms);
+    if !cancelled && elapsed_ms < MIN_PROGRESS_VISIBLE_MS {
+        let delay_ms = (MIN_PROGRESS_VISIBLE_MS - elapsed_ms).max(0) as u64;
+        let deferred = Intent::TransferFinished {
+            id,
+            ok,
+            errors,
+            records,
+            cancelled,
+        };
+        return vec![Effect::DeferTransferFinished {
+            intent: Box::new(deferred),
+            delay_ms,
+        }];
+    }
     let cut_done = progress.kind == ClipKind::Cut && ok > 0 && errors.is_empty() && !cancelled;
     let step = UndoStep::from_records(&records);
     m.progress = None;
@@ -1624,6 +1645,7 @@ mod tests {
             total: 200,
             current: "a.bin".into(),
             paused: false,
+            started_ms: 0,
         });
         // 并发 worker 的旧消息后到时，进度不能倒退。
         reduce(
@@ -1842,6 +1864,7 @@ mod tests {
             total: 0,
             current: String::new(),
             paused: false,
+            started_ms: 0,
         });
         assert!(paste(&mut m).is_empty());
 
@@ -1907,6 +1930,50 @@ mod tests {
     }
 
     #[test]
+    fn fast_transfer_keeps_progress_dialog_visible_briefly() {
+        let mut m = empty_model();
+        m.progress = Some(Progress {
+            id: 7,
+            kind: ClipKind::Copy,
+            done: 1,
+            total: 1,
+            current: "a.txt".into(),
+            paused: false,
+            started_ms: crate::fs::format::now_ms(),
+        });
+        let fx = reduce(
+            &mut m,
+            Intent::TransferFinished {
+                id: 7,
+                ok: 1,
+                errors: Vec::new(),
+                records: Vec::new(),
+                cancelled: false,
+            },
+        );
+        assert!(
+            matches!(fx.as_slice(), [Effect::DeferTransferFinished { delay_ms, .. }] if *delay_ms > 0),
+            "一帧内完成的传输应延迟收口，让进度框可见: {fx:?}"
+        );
+        assert!(m.progress.is_some(), "延迟期间进度模态框应保持打开");
+
+        m.progress.as_mut().unwrap().started_ms =
+            crate::fs::format::now_ms() - MIN_PROGRESS_VISIBLE_MS - 1;
+        let fx = reduce(
+            &mut m,
+            Intent::TransferFinished {
+                id: 7,
+                ok: 1,
+                errors: Vec::new(),
+                records: Vec::new(),
+                cancelled: false,
+            },
+        );
+        assert!(!fx.iter().any(|e| matches!(e, Effect::DeferTransferFinished { .. })));
+        assert!(m.progress.is_none());
+    }
+
+    #[test]
     fn partial_cut_keeps_only_failed_items_in_clipboard() {
         let mut m = empty_model();
         let a = PathBuf::from("/tmp/filemgr-cut-a.txt");
@@ -1919,6 +1986,7 @@ mod tests {
             total: 0,
             current: String::new(),
             paused: false,
+            started_ms: 0,
         });
         let records = vec![ops::TransferRecord {
             src: a,
@@ -1975,6 +2043,7 @@ mod tests {
             total: 0,
             current: String::new(),
             paused: false,
+            started_ms: 0,
         });
         let fx = transfer_finished(
             &mut m,
@@ -2004,6 +2073,7 @@ mod tests {
             total: 100,
             current: "src.txt".into(),
             paused: false,
+            started_ms: 0,
         });
         let fx = transfer_finished(
             &mut m,
@@ -2036,6 +2106,7 @@ mod tests {
             total: 0,
             current: String::new(),
             paused: false,
+            started_ms: 0,
         });
         let fx = reduce(&mut m, Intent::CancelTransfer { id: 3 });
         assert!(matches!(fx.as_slice(), [Effect::CancelTransfer { id: 3 }]));
@@ -2073,6 +2144,7 @@ mod tests {
             total: 0,
             current: String::new(),
             paused: false,
+            started_ms: 0,
         });
 
         let fx = reduce(&mut m, Intent::PauseTransfer { id: 3 });

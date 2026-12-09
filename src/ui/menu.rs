@@ -258,14 +258,14 @@ pub fn menu_layer() {
         );
     });
 
-    if menu.sub_open && is_open {
-        let sub_pos = menu.sub_pos;
-        let sub_sections = menu.sub_sections.clone();
-        Overlay(K_SUBMENU, true, move || {
-            let sub_sections = sub_sections.clone();
-            panel(sub_pos.0, sub_pos.1, sub_sections, true);
-        });
-    }
+    // 每帧都组合一次；关闭时必须传 false，框架才会按 key 注销浮层。
+    // 之前只在 sub_open 时调用，关掉后旧节点仍留在浮层宿主里，盖住对话框。
+    let sub_pos = menu.sub_pos;
+    let sub_sections = menu.sub_sections.clone();
+    Overlay(K_SUBMENU, menu.sub_open && is_open, move || {
+        let sub_sections = sub_sections.clone();
+        panel(sub_pos.0, sub_pos.1, sub_sections, true);
+    });
 }
 
 fn panel(x: f32, y: f32, sections: Vec<Vec<MItem>>, is_sub: bool) {
@@ -571,5 +571,51 @@ fn stub_entry(p: &Path) -> FsEntry {
         virtual_type: None,
         size_known: false,
         glyph: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_clears_both_menu_levels() {
+        let _guard = state::UI_TEST_LOCK.lock().unwrap();
+        open_at(
+            20.0,
+            20.0,
+            vec![vec![MItem {
+                label: "打开方式".to_string(),
+                act: Act::OpenWith,
+                checked: false,
+                enabled: true,
+                hint: "",
+                path: None,
+                children: vec![vec![MItem {
+                    label: "选择其他应用…".to_string(),
+                    act: Act::OpenWith,
+                    checked: false,
+                    enabled: true,
+                    hint: "",
+                    path: None,
+                    children: vec![],
+                }]],
+            }]],
+        );
+        open_sub_at(200.0, 20.0, vec![vec![MItem {
+            label: "选择其他应用…".to_string(),
+            act: Act::OpenWith,
+            checked: false,
+            enabled: true,
+            hint: "",
+            path: None,
+            children: vec![],
+        }]]);
+        let snap = state::menu_snapshot();
+        assert!(snap.open && snap.sub_open, "两级菜单都应处于打开态");
+
+        close();
+        let snap = state::menu_snapshot();
+        assert!(!snap.open && !snap.sub_open, "关闭必须同时清掉两级状态");
     }
 }

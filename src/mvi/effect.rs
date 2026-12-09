@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use super::intent::PendingOp;
+use super::intent::{Intent, PendingOp};
 use crate::fs::open_with::OpenWithApp;
 use crate::fs::ops::{ConflictPolicy, UndoStep};
 use crate::state::{ClipKind, Field, ViewMode};
@@ -142,6 +142,11 @@ pub enum Effect {
     /// 提示气泡的自动消失定时器。
     ToastTimer {
         seq: u64,
+    },
+    /// 传输太快时让进度模态框至少可见一小段时间，到点重投同一条回执。
+    DeferTransferFinished {
+        intent: Box<Intent>,
+        delay_ms: u64,
     },
     /// 还有后台结果没回来：催宿主继续泵帧。
     WakeFrames,

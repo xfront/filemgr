@@ -13,11 +13,9 @@ pub const ADDR_H: f32 = 40.0;
 pub const HEADER_H: f32 = 31.0;
 pub const ROW_H: f32 = 29.0;
 pub const STATUS_H: f32 = 26.0;
-pub const SIDEBAR_W: f32 = 210.0;
 /// 文件视图内部内容的左右留白：行/列头/格子背景与外部容器仍满宽，只内缩图标和文字。
 pub const VIEW_PAD_X: f32 = 12.0;
 pub const SIDE_ITEM_H: f32 = 31.0;
-pub const PREVIEW_W: f32 = 300.0;
 /// 标签页固定宽度（LazyRow 需要常量行宽）。
 pub const TAB_W: f32 = 200.0;
 

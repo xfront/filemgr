@@ -13,10 +13,19 @@ name = "filemgr"
 path = "src/main.rs"
 
 [dependencies]
-#compose = { package = "rustmp", version = "0.1.5" }
-compose = { package = "rustmp", path = "../compose-rs/crates/rustmp" }
+compose = { package = "rustmp", version = "0.1.8" }
+#compose = { package = "rustmp", path = "../compose-rs/crates/rustmp" }
 # 与 compose 同一版本，仅用于装配应用本地字体集合（见 src/fonts.rs）。
 valo = "0.27"
+# 预览区枚举压缩包目录结构与各级大小。
+zip = "9"
+tar = "0.4"
+flate2 = "1"
+sevenz-rust = "0.6"
+# 进程内预览插件：动态加载原生 cdylib，插件与宿主同进程同权限。
+libloading = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

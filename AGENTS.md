@@ -81,7 +81,8 @@ src/
 ├── i18n.rs                 内置词典、外部 ini、语言切换状态
 ├── fs/
 │   ├── mod.rs              文件模块出口
-│   ├── entry.rs            FsEntry、类型/图标/排序/匹配、owner 缓存
+│   ├── archive.rs          压缩包目录树预览（后台枚举 ZIP/TAR）
+├── entry.rs            FsEntry、类型/图标/排序/匹配、owner 缓存
 │   ├── format.rs           大小/时间格式化
 │   ├── open_with.rs        系统关联程序与候选枚举
 │   ├── ops.rs              复制/移动/删除/回收站/撤销栈
@@ -144,8 +145,8 @@ Paste / DropItems
 - 复制按 256 KiB 分块读写，每个 worker 每积累 4 MiB 回投一次 `OpMsg::Progress`，收尾再补一帧。并发消息可能乱序，reducer 用 `max` 保证进度只前进。
 - 后台传输用 `compose::async_rt::spawn_blocking_cancellable`：返回的 `CancelToken` 按 id 登记，UI 按「中止」从 `Effect::CancelTransfer` 取控制柄；worker 每块都查令牌，中止时删半成品、不删源、不进撤销栈。不要自己用裸 `AtomicU64` 管理传输取消。
 - 暂停/继续走同一个 `TransferControl` 的 `Condvar`：`PauseTransfer` 只把 worker 停在分块边界、保留已写出的半成品，`ResumeTransfer` 唤醒继续；暂停中的传输再点「中止」也要能立即唤醒退出。UI 控制按钮使用图标：播放=继续、双竖条=暂停、方块=中止；暂停态另显示「已暂停」文字状态，不再绘制按钮文字。
-- 进度由独立的非模态浮层 `dialogs::progress_dialog()` 展示（不铺遮罩、不吞点击），列表底部细条同时保留；新增文案要走 `t()` 并补 `EN_US`。
-- `ConflictPolicy`：`Skip`、`Overwrite`、`KeepBoth`。无冲突默认 `KeepBoth`。
+- 进度由模态对话框 `dialogs::progress_dialog()` 展示，标题栏关闭等同「中止」并回投 `CancelTransfer`；列表底部细条同时保留。小文件可能一帧内传完，`transfer_finished` 用 `Effect::DeferTransferFinished` 把同一回执延后，保证进度框至少可见 `MIN_PROGRESS_VISIBLE_MS`；用户主动中止不等待。新增文案要走 `t()` 并补 `EN_US`。
+- `ConflictPolicy`：`Skip`、`Overwrite`、`KeepBoth`、`CustomName`。无冲突默认 `KeepBoth`。冲突框输入新名字时，若目标目录当前不存在同名项，主按钮显示「重命名」，`CustomName` 按输入名精确落地；若同名项已存在，主按钮显示「替换」，先备份原目标再覆盖。同批次撞名仍自动避让。
 - 规划阶段用 `reserved: HashSet<PathBuf>` 占用本批次目标名；不同源同名时第二个自动走「副本」名，不能让多个 worker 并发写同一个目标路径。
 - `UndoStep::from_records()` 只按**实际且完整落地**的记录构造：目录子树任一文件失败都不登记，也不删源。
 - 撤销/重做由 `Model::applying_step` 串行化；`ApplyStep` 回执前拒绝新的撤销/重做，失败时只把那一步移回原栈。
@@ -163,10 +164,20 @@ Paste / DropItems
 - 落点用 `LazyListHandle::items_in_rect` 做点命中；指针离开列表时改查 `shell::sidebar_drop_target_at()`，由侧栏重组时登记的 `TREE_NODES` 命中左侧导航树目录。目标必须是真实文件夹且不能在源目录内部。
 - 悬停目标写入 `DROP_TARGET`，详情行/网格格子的绘制回调直接读它画高亮框，不触发整树重组。
 - 拖动时最后一个覆盖层节点会画跟随光标的图标残影和提示框：`移动/复制 N 项 [到 “目标文件夹”]`，文案模板在 `EN_US` 里；该节点必须单独 `invalidate_draw_node()`，父节点失效不会重画兄弟节点。
-- `Overlay(key, open, …)` 的固定 key 必须全局唯一。`open=false` 会按 key 注销浮层；预览层曾与进度对话框共用 `0x464D_0003`，导致复制进度框刚注册就被关闭，只剩列表底部细条。
+- 桌面端三个对话框的展示约定：属性页分「基本信息 / 详细信息 / 卷信息」分组，大图标，目录显示「包含 N 个文件」（统计封顶 20000 时注明），底部有「复制路径」和「确定」；冲突页显示完整源/目标路径和「第 i/n 项」批次进度，两侧图标按类型区分；进度页显示速度/剩余时间（`total=0` 时显示「正在计算…」），控制按钮仍用图标（播放/暂停/方块），不用文字。
+- `Overlay(key, open, …)` 的固定 key 必须全局唯一，且**每帧都要调用**（关闭时传 `false`），框架靠这次调用按 key 注销浮层。不能只在打开时组合：菜单二级浮层曾因 `if sub_open { Overlay(..., true) }` 导致关闭后旧节点残留，盖住打开方式对话框。预览层曾与进度对话框共用 `0x464D_0003`，也会互相注销。
 - 目标文件夹行/格子用 `primary_container` 填充 + `primary` 蓝框突出，效果对齐 Linux Mint/Nemo。
 - Release 用最后一次 Move 的坐标（Release 坐标不可靠），发 `Intent::DropItems`；默认移动，`Ctrl` + 拖动复制。Press 时的全局修饰键可能慢一帧，Move 中持续刷新 `kind`，Release 前再按当前 Ctrl 确认一次，避免刚按 Ctrl 就拖时误判为移动。
 - 拖完设置 `SUPPRESS`，避免引擎把松手当作一次普通点击去打开或改选区。
+
+### 4.4.1 可拖动分割（SplitRow）
+
+- 主体侧栏 / 列表 / 预览用框架 `compose::material::widgets::SplitRow`，分隔条可拖动改比例；初始比例按常见窗口宽换算，不再有固定像素宽度常量。分隔条**视觉是 1px 细线**（draw 里 `fill_rect` 居中 1px），但节点布局仍保留 6px 命中区便于拖动——不要把节点本身缩到 1px，否则点不中。
+- 框架 `SplitRow` 的 `split_grab` 必须用父容器**绝对矩形**（`node_abs_rect`）换算全局指针，不能用父节点局部坐标，否则嵌进标签页容器后拖动比例错乱。取父节点 ref 后要先退出 `with_runtime` 借用再算矩形，避免 `RefCell` 重入。
+- 内核 `pointer_move` 里比例拖拽（`drag_move_global`）必须先于 `dispatch_pointer_move`：分隔条按住后指针移入文件列表等带 `pointer_input` 的区域时，若先派发 pointer_input 会被它抢走 Move，表现为「拖不动」。滚动条拖拽同理已有先例。
+- 框架 `SplitRow` / `SplitColumn` 不用 overlay content 注册左右内容，直接在 Box 里调用闭包（`Rc` 包装满足 `Fn`）：overlay 在嵌套/重组时首帧可能未注册，导致初始布局错乱、点击一下才正常，还会干扰分隔条命中。
+- 框架 `dispatch_scrollbar_down` 的滚动条命中区向右外扩 32px，会盖住紧邻滚动容器的分隔条；命中链上若有 `on_press`（分隔条/滑杆），滚动条必须让位，否则侧栏一出现滚动条分隔条就拖不动。
+- 分割面板内部内容不能依赖固定宽度：侧栏树行、预览路径、压缩包树文件名用 `ui::ctl::clip_text_flex` 按布局实际宽度省略；网格列数用 `ui::list::grid_cols` 读取列表实际宽度（`pane_width`），首次组合才按初始比例估算。`pane_width` 必须过滤首帧未布局的 0 宽度和视图切换残留的窄 handle（列表区不可能窄于视口 30%），fallback 也要给下限，否则网格首帧会退化成 1 列、要点一下才恢复。重组瞬间上一帧节点矩形可能已失效：此时必须沿用 `LAST_PANE_WIDTH` 缓存的真实宽度，不能退回按初始比例（侧栏 17% / 预览 30%）估算——用户拖过 splitter 后两者不符，同一块区域会在 10 列和 11 列之间跳。
 
 ### 4.5 网格改名
 
@@ -181,6 +192,20 @@ Paste / DropItems
 普通平台继续用 `compose::platform::services::clipboard::set_text`。Linux 上 `arboard` 的 `Clipboard` 一旦 drop 就失去 selection owner，剪贴板管理器可能来不及读取，因此 `store::write_clipboard()` 在后台线程用 `SetExtLinux::wait_until` 保活约 1.2 秒，再通过 `post_to_main` 回投结果。
 
 属性对话框的「完整路径」用框架的 `SelectableText`（只读字段：拖选/双击/Ctrl+C 复制，键盘输入被挡掉），不要退回普通 `Text`。
+
+### 4.6.1 预览 Provider 与进程内插件
+
+`fs/preview.rs` 定义 `PreviewProvider`：`name/priority/load`，只产出 `PreviewData`（文本、图片路径、压缩包树、错误），不接触 compose 控件。内置文本/图片/压缩包都是 Provider；`应用数据目录/preview_plugins/` 下当前平台的原生动态库（`.so`/`.dylib`/`.dll`）也是 Provider，按 `priority` 竞争。插件走 `libloading` 在**进程内**加载，C ABI 导出 `filemgr_preview_abi_version/filemgr_preview_probe/filemgr_preview_load`；输出缓冲区由宿主分配（上限 8 MiB），插件直接 `std::fs` 读目标文件生成 `PreviewData` JSON，不再有沙箱与宿主导入函数。插件与宿主同权限，只能安装可信插件，且必须 `catch_unwind` 防止 panic 跨 ABI 边界。`start()` 在后台线程优先选 Provider，`Msg::Ready` 由 `mvi::pump()` 回投到 `state::apply_preview_data()`，UI 线程不执行插件代码。可编译示例见 `plugins/preview-example/`；规范见 `docs/preview-plugin-abi.md`。
+
+### 4.6.2 图片预览
+
+`compose::material::widgets::Image` 按解码出的原始尺寸等比 contain 居中绘制，不再把像素拉伸到节点矩形；预览面板只给图片一个最大可见区域即可，不要在应用层按固定宽高比算尺寸。列表缩略图同理由控件保证不失真。
+
+框架实现要点：原始尺寸存在 `image_cache` 的**全局线程安全表**（`submit_decoded` 写入、`dimensions()` 任意线程可读），不是 thread_local——否则组合/绘制线程读不到。解码完成没有状态读取者，内核 `frame()` 在 `consume_decoded()` 返回真时必须 `schedule_all_scopes()` 强制重组，否则 Image 的 token/比例停在占位帧、保留缓存一直复用旧矩形。端到端回归见 `compose-material/tests/image_aspect.rs`。
+
+### 4.6.3 压缩包预览
+
+`fs/archive.rs` 在后台枚举 ZIP 系（`.zip/.apk/.jar/.aar/.war/.ear`）、TAR 系（`.tar/.tar.gz/.tgz`）和 `.7z`（`sevenz-rust`）的条目；`.rar` 走系统 `7z l -slt`，找不到 `7z/7za/7zz` 时回投词典 key 提示。条目按路径插入目录树并后序汇总各级大小；结果作为 `PreviewData::Archive` 由内置 `ArchiveProvider` 返回，经 `fs::preview` 的 `INBOX` → `mvi::pump()` → `state::apply_preview_data()` 进入视图侧缓存，按路径丢弃过期结果。后台线程不得触碰 `i18n::t()` 或 `MainCell`，错误只回传词典 key，译文在主线程绘制时再取。预览面板用与侧栏导航树一致的箭头/图标/缩进行，并放在独立 `.VerticalScroll()` 容器里（最多 360px 高、组合最多 200 行）；超过 20000 项只解析前 20000 项并提示截断，渲染到 200 行时再提示一次；文件达到 100 MB（十进制，与 `human_size` 的四舍五入显示一致，`>=`）的压缩包在 `build()` 入口直接回带词典 key 的提示，不枚举条目，避免巨型包长时间占后台线程；`supported()` 的扩展名必须覆盖 `glyph_of` 判为 `Glyph::Archive` 的全部后缀，否则预览面板一直等不到回执、卡在「正在解析压缩包…」；目录行点击展开/折叠，展开状态按压缩包路径隔离。
 
 ### 4.7 多语言
 
@@ -239,14 +264,16 @@ Paste / DropItems
 - 命中行/格子用 `active_lazy()` 的 `items_in_rect`，给点一个极小正矩形。
 - `LazyGrid` 按整格宽/整格高命中，网格里视觉上的空白也落在某个条目上；Press 时要再用图标/文件名矩形判定内容命中，空白作为 `ANCHOR` 框选起点，否则一按下就进入条目拖放，永远拉不出多选。
 - 空白单击在 Release 收口：没形成 `BAND` 就取消改名或 `ClearSelection`，同时置 `SUPPRESS` 吞掉随后派给格子的 click；`handle_file_click` 的 `take_suppress()` 必须早于改名提交。
+- 虚拟项（`virtual_item`，如「此电脑」的卷条目）与失效路径只是**不可拖放**，仍是可点击条目：Press 时不能把它们当空白设 `ANCHOR`，否则 Release 写 `SUPPRESS` 会吞掉真正的点击，双击进不了目录。用 `draggable_entry()` 统一判定。
 - 模态/菜单/地址栏编辑时 raw 手势让位；行内改名例外，否则空白单击到不了 raw 层。改名框几何统一由 `grid_rename_box` 提供，命中判定要覆盖输入框下半部。
-- 所有对话框都用 compose 的 `Dialog`（`compose::material::widgets::DialogEx as Dialog`）承载，不再自己用 `Overlay + Clickable + Canvas` 画遮罩。框架的 `DialogEx` 支持状态驱动 `open`、遮罩点击回调、`scrim=false` 非模态浮层和调用方卡片 modifier，卡片自身吞掉空白点击。「复选框 + 文案」也必须共用一个可点击区。
+- 所有对话框（含进度）都用 compose 的 `DialogWithTitle`：桌面端由框架开原生无边框窗口，标题栏拖动和右上角关闭由框架负责；`open` 由模型推导，`on_dismiss` 回投对应 Intent（普通框 `Escape`，进度框 `CancelTransfer`），不要在内容里再画一套标题栏。不要自己用 `Overlay + Clickable + Canvas` 画遮罩。「复选框 + 文案」也必须共用一个可点击区。
 - `keep_focus_visible` 只在 `Model::focus_scroll`（键盘导航）为真时滚进视口；鼠标点选的行本来就在眼前，别让自动滚动把它往上拽一页。
 
 ### 新增键盘快捷键
 
 - 快捷键统一在 `raw_input` 层用 `RawEvent::Key` 拦截；修饰键读事件自带的 `ctrl/shift/alt/meta`，不要用 `mods()` 的全局缓存——它可能比 `ModifiersChanged` 慢一帧。
 - 首字母跳转只接受单字符键。像 `"ControlLeft"` 这样的命名键不能读首字符当成字母，否则单按 Ctrl 会跳到以 C 开头的项（大图标视图里尤其明显）。
+- 网格（大/中图标）的行索引是行主序：左右键是相邻格（±1），上下键是整行（±列数），PageUp/Down 的 delta 也要带列数（reducer 再乘 10）。不要让左右跨行、上下只走一格——曾因 `ArrowLeft` 误用 `.min(1)`、`ArrowRight` 用列数、上下固定 ±1 导致导航错乱。列数用 `input::grid_columns()`，详情/列表返回 0（上下 ±1、左右不导航）。
 
 ### 新增翻译
 
