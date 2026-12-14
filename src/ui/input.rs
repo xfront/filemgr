@@ -1,421 +1,394 @@
-//! 全局键盘快捷键。
+//! 全局快捷键：README「Keyboard shortcuts」表里所有按键都在这里映射成 Intent。
 //!
-//! 引擎的 `NavKey` 不带修饰键，文本框也会吃掉方向键，所以统一在 `raw_input` 层拦截：
-//! 这里返回 `true` 表示已消费，`false` 才继续走默认路由（文本输入 / 滚动）。
+//! 事件先交给全局组合键层，再按「地址栏 / 改名 → 模态 → 焦点控件 → 列表语义」的顺序分发。
+//! 组合键处理器在 [`super::shell::Shell`] 组合的最后登记，因此 `dispatchKey` 逆序分发时
+//! 它先于框架 `InputField` 的处理器运行：Ctrl+T 不会被搜索框当成字符 't' 插进去。
+//! 修饰键快照由窗口事件侧 `ModifiersChanged` 更新，不依赖全局缓存的事后同步。
 
-use compose::layout::viewport_size;
-use compose::raw_input::{RawEvent, install};
-use compose::render::current_window;
+use std::cell::Cell;
+
+use rustmp::runtime::runtime::interaction::InteractionKey;
+use rustmp::runtime::prelude::currentComposer;
 
 use crate::mvi::{Intent, dispatch};
-use crate::state;
-use crate::ui::menu;
+use crate::state::{self, MainCell, ViewMode};
 
-/// 当前按住的修饰键 `(Ctrl, Shift, Alt)`。
-///
-/// 点击回调拿不到修饰键（引擎的点击模型不带 modifier），而列表的多选语义是「按下 Ctrl
-/// 再点」，取值时刻在鼠标事件里，所以读引擎的实时修饰键状态：三个桌面平台同源（winit 的
-/// `ModifiersChanged`），不必像 Windows 那样去问系统。
-///
-/// macOS 上承担这个语义的是 Command（Ctrl 反而没人用），所以那边把 Command 算进 Ctrl。
-pub fn mods() -> (bool, bool, bool) {
-    let m = compose::raw_input::modifiers();
-    (
-        m.ctrl || (cfg!(target_os = "macos") && m.meta),
-        m.shift,
-        m.alt,
-    )
+use super::{focus, list};
+
+/// 事件侧修饰键状态；macOS 上 `Command` (`meta`) 与 `Ctrl` 等价。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
 }
 
-/// 每次重组都可调用：同窗口重复登记会覆盖旧处理器。
-pub fn install_shortcuts() {
-    let Some(handle) = current_window() else {
-        return;
-    };
-    install(handle, |ev, w, _h| on_event(ev, w));
+impl Mods {
+    pub const NONE: Self = Self { ctrl: false, shift: false, alt: false, meta: false };
+
+    /// Ctrl/⌘ 主修饰键。
+    pub fn command(self) -> bool {
+        self.ctrl || self.meta
+    }
+
+    /// 没有任何修饰键（字母/数字首字母跳转只用这种状态）。
+    pub fn plain(self) -> bool {
+        !(self.ctrl || self.shift || self.alt || self.meta)
+    }
 }
 
-fn on_event(ev: &RawEvent, win_w: f32) -> bool {
-    // 模态浮层/菜单打开时，键盘一律不穿透到背后的列表；鼠标仍交给浮层自己的命中链。
-    if state::modal_open() || menu::is_open() {
-        let RawEvent::Key(k) = ev else { return false };
-        if !k.press {
-            return false;
-        }
-        if k.key == "Escape" {
-            if menu::is_open() {
-                return menu::escape();
+static MODS: MainCell<Cell<Mods>> = MainCell::new(Cell::new(Mods::NONE));
+static TEXT_EDIT: MainCell<Cell<bool>> = MainCell::new(Cell::new(false));
+
+/// 由窗口事件侧收到 `ModifiersChanged` 时调用。
+pub fn set_mods(m: Mods) {
+    MODS.set(m);
+}
+
+pub fn mods() -> Mods {
+    MODS.get()
+}
+
+/// 组合期标记搜索框是否持有焦点，避免把搜索框里的文字输入当成列表快捷键。
+pub fn set_text_edit(on: bool) {
+    TEXT_EDIT.set(on);
+}
+
+fn text_edit() -> bool {
+    TEXT_EDIT.get()
+}
+
+/// README 中的组合键 → Intent；`active` 是当前标签页下标（供 Ctrl+W 关闭）。
+///
+/// 纯函数，便于逐条回归测试；`None` 表示不是组合快捷键，继续走语义键分发。
+pub fn shortcut_intent(key: &InteractionKey, m: Mods, active: usize) -> Option<Intent> {
+    if m.command() && !m.alt && !m.shift {
+        match key {
+            InteractionKey::Character('t' | 'T') => return Some(Intent::NewTab(None)),
+            InteractionKey::Character('w' | 'W') => return Some(Intent::CloseTab(active)),
+            InteractionKey::Character('l' | 'L' | 'd' | 'D') => return Some(Intent::BeginAddress),
+            InteractionKey::Character('f' | 'F') => return Some(Intent::FocusSearch),
+            InteractionKey::Character('z' | 'Z') => return Some(Intent::Undo),
+            InteractionKey::Character('y' | 'Y') => return Some(Intent::Redo),
+            InteractionKey::Character('i' | 'I') => return Some(Intent::InvertSelection),
+            InteractionKey::Character('r' | 'R') => return Some(Intent::Refresh),
+            InteractionKey::Character('p' | 'P') => return Some(Intent::TogglePreview),
+            InteractionKey::Character('e' | 'E') => return Some(Intent::ToggleDark),
+            InteractionKey::Character('0') => {
+                return Some(Intent::SetViewMode(ViewMode::Details));
             }
-            dispatch(Intent::Escape);
-            return true;
+            InteractionKey::Backspace => return Some(Intent::Up),
+            _ => {}
         }
-        // 对话框里的搜索框等控件仍需要正常输入；Esc 已在上面单独处理。
-        if state::modal_open() && compose::material::widgets::InputFocused() {
-            return false;
+    }
+    if m.command() && !m.alt && m.shift {
+        if matches!(key, InteractionKey::Character('n' | 'N')) {
+            return Some(Intent::NewFolder);
+        }
+    }
+    if m.alt && !m.command() {
+        match key {
+            InteractionKey::ArrowLeft => return Some(Intent::Back),
+            InteractionKey::ArrowRight => return Some(Intent::Forward),
+            InteractionKey::ArrowUp => return Some(Intent::Up),
+            InteractionKey::ArrowDown => return Some(Intent::OpenFocused),
+            InteractionKey::Enter => return Some(Intent::Properties(None)),
+            InteractionKey::Character(c @ '1'..='4') => {
+                return Some(Intent::ActivateTab((*c as u8 - b'1') as usize));
+            }
+            _ => {}
+        }
+    }
+    if m.shift && !m.command() && !m.alt && matches!(key, InteractionKey::Delete) {
+        return Some(Intent::Delete { permanent: true });
+    }
+    None
+}
+
+/// 只有无修饰键的字母/数字才触发首字母跳转，避免 Ctrl+T 之类变成跳到 T 开头的项。
+fn allow_type_ahead(m: Mods, c: char) -> bool {
+    m.plain() && c.is_ascii_alphanumeric()
+}
+
+/// 网格视图每行格子数；详情/列表返回 1（上下一行、左右不导航）。
+pub fn grid_cols() -> usize {
+    list::grid_column_count()
+}
+
+fn focus_pos() -> (Option<usize>, usize) {
+    crate::state::peek(|m| {
+        let tab = m.tab();
+        let count = tab.row_count();
+        let idx = tab.focus.as_ref().and_then(|p| tab.index_of(p));
+        (idx, count)
+    })
+}
+
+/// 左右键不能跨行：行首再按左、行尾再按右都保持原样。
+fn can_move_horizontal(delta: i32) -> bool {
+    let cols = grid_cols();
+    if cols <= 1 {
+        return false;
+    }
+    let (idx, count) = focus_pos();
+    match (delta, idx) {
+        (-1, Some(i)) => i % cols > 0,
+        (1, Some(i)) => i + 1 < count && i % cols + 1 < cols,
+        (1, None) => count > 0,
+        _ => false,
+    }
+}
+
+fn global(key: &InteractionKey) -> bool {
+    let m = mods();
+    let intent = match key {
+        InteractionKey::Copy => Intent::CopySelection { cut: false },
+        InteractionKey::Cut => Intent::CopySelection { cut: true },
+        InteractionKey::Paste => Intent::Paste,
+        InteractionKey::SelectAll => Intent::SelectAll,
+        InteractionKey::Enter => Intent::OpenFocused,
+        InteractionKey::Backspace => Intent::Back,
+        InteractionKey::Delete => Intent::Delete { permanent: false },
+        InteractionKey::ArrowLeft if can_move_horizontal(-1) => Intent::MoveFocus {
+            delta: -1, extend: false, page: false,
+        },
+        InteractionKey::ArrowRight if can_move_horizontal(1) => Intent::MoveFocus {
+            delta: 1, extend: false, page: false,
+        },
+        InteractionKey::ArrowLeft | InteractionKey::ArrowRight => return false,
+        InteractionKey::ArrowUp => Intent::MoveFocus {
+            delta: -(grid_cols() as i32), extend: false, page: false,
+        },
+        InteractionKey::ArrowDown => Intent::MoveFocus {
+            delta: grid_cols() as i32, extend: false, page: false,
+        },
+        InteractionKey::SelectLeft if can_move_horizontal(-1) => Intent::MoveFocus {
+            delta: -1, extend: true, page: false,
+        },
+        InteractionKey::SelectRight if can_move_horizontal(1) => Intent::MoveFocus {
+            delta: 1, extend: true, page: false,
+        },
+        InteractionKey::SelectLeft | InteractionKey::SelectRight => return false,
+        InteractionKey::SelectUp => Intent::MoveFocus {
+            delta: -(grid_cols() as i32), extend: true, page: false,
+        },
+        InteractionKey::SelectDown => Intent::MoveFocus {
+            delta: grid_cols() as i32, extend: true, page: false,
+        },
+        InteractionKey::Home => Intent::JumpFocus(0),
+        InteractionKey::End => {
+            let n = crate::state::peek(|m| m.tab().row_count());
+            Intent::JumpFocus(n.saturating_sub(1))
+        }
+        InteractionKey::Character(' ') => Intent::QuickLook,
+        InteractionKey::Character(c) if allow_type_ahead(m, *c) => Intent::TypeAhead(*c),
+        _ => return false,
+    };
+    dispatch(intent);
+    true
+}
+
+fn on_key(key: &InteractionKey) -> bool {
+    let m = mods();
+    // Esc 逐层退出浮层 / 编辑态 / 搜索词，优先于模态拦截。
+    if *key == InteractionKey::Escape {
+        if state::address_edit() {
+            dispatch(Intent::EndAddress {
+                apply: false,
+                text: state::address_state().get(),
+            });
+        } else if state::rename_path().is_some() {
+            dispatch(Intent::CancelRename);
+        } else {
+            dispatch(Intent::Escape);
         }
         return true;
     }
-
-    // 鼠标三事件先看地址栏是否失焦，再给标签页拖拽和列表的橡皮筋框选判定。
-    match ev {
-        RawEvent::Press { x, y, .. } => {
-            let (vw, _) = viewport_size();
-            let scale = if vw > 0.0 { win_w / vw } else { 1.0 };
-            if state::address_edit() && !super::shell::address_hit(*x / scale, *y / scale) {
-                dispatch(Intent::EndAddress {
-                    apply: false,
-                    text: state::address_text(),
-                });
-            }
-        }
-        _ => {}
+    // README 组合快捷键优先于文本框：Ctrl+T / Ctrl+F 等不能在编辑框里插字符。
+    if let Some(intent) = shortcut_intent(key, m, state::peek(|x| x.active)) {
+        dispatch(intent);
+        return true;
     }
-    match ev {
-        RawEvent::Press { .. } | RawEvent::Move { .. } | RawEvent::Release { .. } => {
-            if super::shell::tab_mouse(ev, win_w) {
-                return true;
-            }
-            return super::list::marquee_mouse(ev, win_w);
-        }
-        _ => {}
-    }
-    let RawEvent::Key(k) = ev else { return false };
-    if !k.press {
+    // 模态浮层打开时除 Esc 外不让列表快捷键穿透。
+    if state::modal_open() {
         return false;
     }
-    let key = k.key.as_str();
-    // 用事件自带的修饰键状态：`mods()` 读的是全局缓存，可能比 `ModifiersChanged`
-    // 慢一帧。单独按 Ctrl 的那一帧若读成 false，"ControlLeft" 就会漏到 type-ahead。
-    let ctrl = k.ctrl || (cfg!(target_os = "macos") && k.meta);
-    let shift = k.shift;
-    let alt = k.alt;
-    let field_focus = compose::material::widgets::InputFocused();
-
-    // 文本框里：只处理「取消编辑」级别的键，其余交回输入路由。
-    if field_focus {
-        if key == "Escape" {
-            if state::rename_row().is_some() {
-                dispatch(Intent::CancelRename);
-                return true;
-            }
-            if state::address_edit() {
-                dispatch(Intent::EndAddress {
-                    apply: false,
-                    text: state::address_text(),
-                });
-                return true;
-            }
-            // 剩下唯一能聚焦的就是搜索框：Esc = 清空搜索（Win11 行为），
-            // 有递归搜索在跑也一并取消。
-            dispatch(Intent::Escape);
+    // 地址栏编辑优先：Enter 提交路径；其余编辑键交给框架输入框。
+    if state::address_edit() {
+        if *key == InteractionKey::Enter {
+            dispatch(Intent::EndAddress {
+                apply: true,
+                text: state::address_state().get(),
+            });
             return true;
         }
-        return ctrl && handle_editing_shortcuts(key, shift);
+        return false;
     }
-
-    if let Some(i) = fn_key(key) {
-        return match i {
-            1 => {
-                menu::close();
-                true
-            }
-            2 => {
-                dispatch(Intent::RenameFocused);
-                true
-            }
-            3 => {
-                dispatch(Intent::SearchRecursive(state::query()));
-                true
-            }
-            5 => {
-                dispatch(Intent::Refresh);
-                true
-            }
-            6 => {
-                dispatch(Intent::ToggleHidden);
-                true
-            }
-            9 => {
-                dispatch(Intent::Properties(None));
-                true
-            }
-            _ => false,
-        };
-    }
-
-    if ctrl {
-        return match key.to_ascii_lowercase().as_str() {
-            "n" if shift => {
-                dispatch(Intent::NewFolder);
-                true
-            }
-            "t" => {
-                dispatch(Intent::NewTab(None));
-                true
-            }
-            "w" => {
-                dispatch(Intent::CloseTab(state::active_index()));
-                true
-            }
-            "l" | "d" if !alt => {
-                dispatch(Intent::BeginAddress);
-                true
-            }
-            "c" => {
-                dispatch(Intent::CopySelection { cut: false });
-                true
-            }
-            "x" => {
-                dispatch(Intent::CopySelection { cut: true });
-                true
-            }
-            "v" => {
-                dispatch(Intent::Paste);
-                true
-            }
-            "z" if shift => {
-                dispatch(Intent::Redo);
-                true
-            }
-            "z" => {
-                dispatch(Intent::Undo);
-                true
-            }
-            "y" => {
-                dispatch(Intent::Redo);
-                true
-            }
-            "a" => {
-                dispatch(Intent::SelectAll);
-                true
-            }
-            "i" => {
-                dispatch(Intent::InvertSelection);
-                true
-            }
-            "r" => {
-                dispatch(Intent::Refresh);
-                true
-            }
-            "p" => {
-                dispatch(Intent::TogglePreview);
-                true
-            }
-            "e" => {
-                dispatch(Intent::ToggleDark);
-                true
-            }
-            "f" => {
-                dispatch(Intent::FocusSearch);
-                true
-            }
-            "backspace" => {
-                dispatch(Intent::Up);
-                true
-            }
-            "0" => {
-                dispatch(Intent::ZoomReset);
-                true
-            }
-            _ => false,
-        };
-    }
-
-    if alt {
-        return match key {
-            "ArrowLeft" => {
-                dispatch(Intent::Back);
-                true
-            }
-            "ArrowRight" => {
-                dispatch(Intent::Forward);
-                true
-            }
-            "ArrowUp" => {
-                dispatch(Intent::Up);
-                true
-            }
-            "ArrowDown" => {
-                dispatch(Intent::OpenFocused);
-                true
-            }
-            "d" | "D" => {
-                dispatch(Intent::BeginAddress);
-                true
-            }
-            "Enter" => {
-                dispatch(Intent::Properties(None));
-                true
-            }
-            "1" | "2" | "3" | "4" => {
-                if let Some(i) = key.chars().next().and_then(|c| c.to_digit(10)) {
-                    let idx = (i - 1) as usize;
-                    if idx < state::tab_count() {
-                        dispatch(Intent::ActivateTab(idx));
-                    }
-                }
-                true
-            }
-            _ => false,
-        };
-    }
-
-    match key {
-        // Esc 先关右键菜单（和 Win11 一致），再退到「取消编辑 / 清搜索」这一层。
-        "Escape" => {
-            super::list::cancel_pending_rename();
-            if menu::escape() {
-                true
-            } else if state::can_escape() {
-                dispatch(Intent::Escape);
-                true
+    // 就地改名优先：Enter 提交，不让列表把 Enter 当成打开。
+    if let Some(path) = state::rename_path() {
+        if *key == InteractionKey::Enter {
+            // 编辑框因过滤/滚动不在画面上时，别让看不见的输入框吞掉 Enter。
+            if state::rename_row().is_none() {
+                dispatch(Intent::CancelRename);
             } else {
-                false
+                dispatch(Intent::CommitRename {
+                    path,
+                    name: state::rename_text().get(),
+                });
             }
+            return true;
         }
-        "Enter" => {
-            dispatch(Intent::OpenFocused);
-            true
-        }
-        "Backspace" => {
-            dispatch(Intent::Back);
-            true
-        }
-        "Delete" => {
-            dispatch(Intent::Delete { permanent: shift });
-            true
-        }
-        " " | "Space" => {
-            dispatch(Intent::QuickLook);
-            true
-        }
-        "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" => {
-            let delta = arrow_delta(key, grid_columns());
-            if delta == 0 {
-                return false;
+        return false;
+    }
+    // 搜索框持有焦点时编辑键（含空格）归输入框，不触发 QuickLook / 首字母跳转。
+    if text_edit() {
+        return false;
+    }
+    // 焦点优先：树 / 列表等控件先消费，未消费才落到全局语义。
+    if focus::dispatch(key) {
+        return true;
+    }
+    global(key)
+}
+
+/// 在窗口内容里登记一次全局键盘处理器。
+pub fn install_shortcuts() {
+    currentComposer().registerKey(on_key);
+}
+
+/// 供窗口事件组件兜底调用（处理 rustmp 未归一成 `InteractionKey` 的键）。
+pub fn on_raw_key(key: &str) -> bool {
+    let editing = state::address_edit() || state::rename_path().is_some() || text_edit();
+    let intent = match key {
+        "Space" if !editing && !state::modal_open() => Intent::QuickLook,
+        "F2" => {
+            if state::modal_open() || editing {
+                // 改名中再次按 F2 会重置输入缓冲，直接忽略。
+                return true;
             }
-            dispatch(Intent::MoveFocus {
-                delta,
-                extend: shift,
-                page: false,
-            });
-            true
+            Intent::RenameFocused
         }
-        "PageUp" => {
-            // reducer 里 page 会再乘 10：网格按 10 行算，详情按 10 行算。
-            let cols = grid_columns();
-            dispatch(Intent::MoveFocus {
-                delta: if cols > 0 { -cols } else { -1 },
-                extend: shift,
-                page: true,
-            });
-            true
-        }
-        "PageDown" => {
-            let cols = grid_columns();
-            dispatch(Intent::MoveFocus {
-                delta: if cols > 0 { cols } else { 1 },
-                extend: shift,
-                page: true,
-            });
-            true
-        }
-        "Home" => {
-            dispatch(Intent::JumpFocus(0));
-            true
-        }
-        "End" => {
-            dispatch(Intent::JumpFocus(state::row_count().saturating_sub(1)));
-            true
-        }
-        _ => {
-            // 首字母跳转（type-ahead）：只认单字符键。
-            match typeahead_char(key) {
-                Some(ch) => {
-                    dispatch(Intent::TypeAhead(ch));
-                    true
-                }
-                None => false,
+        "F3" => {
+            if state::modal_open() || state::address_edit() || state::rename_path().is_some() {
+                return true;
             }
+            let q = crate::state::search_state().get();
+            Intent::SearchRecursive(q)
         }
-    }
-}
-
-/// 文本框内的 Ctrl+C/V/X/A：交给库的输入路由处理，这里只放行。
-fn handle_editing_shortcuts(_key: &str, _shift: bool) -> bool {
-    false
-}
-
-fn fn_key(key: &str) -> Option<u8> {
-    let n = key.strip_prefix('F')?.parse::<u8>().ok()?;
-    (n <= 12).then_some(n)
-}
-
-/// 首字母跳转只接受单字符键。`"ControlLeft"` 这类命名键不能读首字符当成字母，
-/// 否则单独按 Ctrl（大图标视图里尤其明显）会跳到以 C 开头的项。
-fn typeahead_char(key: &str) -> Option<char> {
-    let mut chars = key.chars();
-    match (chars.next(), chars.next()) {
-        (Some(ch), None) if ch.is_alphanumeric() || ch == '.' || ch == '_' => Some(ch),
-        _ => None,
-    }
-}
-
-/// 方向键步长。网格索引按行主序排：左右是相邻格（±1），上下是整行（±cols）；
-/// 详情/列表视图 cols=0，上下 ±1、左右不导航。
-fn arrow_delta(key: &str, cols: i32) -> i32 {
-    match key {
-        "ArrowUp" => if cols > 0 { -cols } else { -1 },
-        "ArrowDown" => if cols > 0 { cols } else { 1 },
-        "ArrowLeft" => if cols > 0 { -1 } else { 0 },
-        "ArrowRight" => if cols > 0 { 1 } else { 0 },
-        _ => 0,
-    }
-}
-
-/// 网格视图一行几列 —— 上下/翻页键步长据此计算。
-fn grid_columns() -> i32 {
-    match state::view_mode() {
-        state::ViewMode::Details | state::ViewMode::List => 0,
-        m => {
-            let (cw, _) = m.cell();
-            super::list::grid_cols(cw) as i32
-        }
-    }
+        "F5" | "F6" | "F9" if !state::modal_open() => match key {
+            "F5" => Intent::Refresh,
+            "F6" => Intent::ToggleHidden,
+            _ => Intent::Properties(None),
+        },
+        "PageUp" if !editing && !state::modal_open() => Intent::MoveFocus {
+            delta: -(grid_cols() as i32) * 10,
+            extend: false,
+            page: false,
+        },
+        "PageDown" if !editing && !state::modal_open() => Intent::MoveFocus {
+            delta: grid_cols() as i32 * 10,
+            extend: false,
+            page: false,
+        },
+        _ => return false,
+    };
+    dispatch(intent);
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn arrow_delta_follows_grid_row_major_order() {
-        // 网格：左右相邻格，上下整行，不能把方向弄反或截断。
-        assert_eq!(arrow_delta("ArrowLeft", 10), -1);
-        assert_eq!(arrow_delta("ArrowRight", 10), 1);
-        assert_eq!(arrow_delta("ArrowUp", 10), -10);
-        assert_eq!(arrow_delta("ArrowDown", 10), 10);
-        assert_eq!(arrow_delta("ArrowUp", 11), -11);
-        assert_eq!(arrow_delta("ArrowDown", 11), 11);
-        // 详情/列表：上下逐行，左右不导航。
-        assert_eq!(arrow_delta("ArrowUp", 0), -1);
-        assert_eq!(arrow_delta("ArrowDown", 0), 1);
-        assert_eq!(arrow_delta("ArrowLeft", 0), 0);
-        assert_eq!(arrow_delta("ArrowRight", 0), 0);
+    fn cmd() -> Mods {
+        Mods { ctrl: true, ..Mods::NONE }
+    }
+    fn alt() -> Mods {
+        Mods { alt: true, ..Mods::NONE }
+    }
+    fn shift() -> Mods {
+        Mods { shift: true, ..Mods::NONE }
+    }
+    fn ch(c: char) -> InteractionKey {
+        InteractionKey::Character(c)
     }
 
     #[test]
-    fn typeahead_ignores_named_modifier_keys() {
-        assert_eq!(typeahead_char("C"), Some('C'));
-        assert_eq!(typeahead_char("."), Some('.'));
-        assert_eq!(typeahead_char("_"), Some('_'));
-        // 修饰键/功能键的命名字符串不能再被读成首字母。
-        assert_eq!(typeahead_char("ControlLeft"), None);
-        assert_eq!(typeahead_char("ControlRight"), None);
-        assert_eq!(typeahead_char("ShiftLeft"), None);
-        assert_eq!(typeahead_char("AltRight"), None);
-        assert_eq!(typeahead_char("F1"), None);
-        assert_eq!(typeahead_char("ArrowUp"), None);
-        assert_eq!(typeahead_char(""), None);
+    fn ctrl_shortcuts_map_to_readme_actions() {
+        let cases = [
+            (ch('t'), cmd(), "Ctrl+T new tab"),
+            (ch('w'), cmd(), "Ctrl+W close tab"),
+            (ch('l'), cmd(), "Ctrl+L address"),
+            (ch('d'), cmd(), "Ctrl+D address"),
+            (ch('f'), cmd(), "Ctrl+F search"),
+            (ch('z'), cmd(), "Ctrl+Z undo"),
+            (ch('y'), cmd(), "Ctrl+Y redo"),
+            (ch('i'), cmd(), "Ctrl+I invert"),
+            (ch('r'), cmd(), "Ctrl+R refresh"),
+            (ch('p'), cmd(), "Ctrl+P preview"),
+            (ch('e'), cmd(), "Ctrl+E dark"),
+            (ch('0'), cmd(), "Ctrl+0 details"),
+            (InteractionKey::Backspace, cmd(), "Ctrl+Backspace parent"),
+        ];
+        for (key, m, label) in cases {
+            assert!(shortcut_intent(&key, m, 2).is_some(), "{label}");
+        }
+        assert!(matches!(shortcut_intent(&ch('w'), cmd(), 3), Some(Intent::CloseTab(3))));
+        assert!(matches!(
+            shortcut_intent(&ch('0'), cmd(), 0),
+            Some(Intent::SetViewMode(ViewMode::Details))
+        ));
+        assert!(matches!(
+            shortcut_intent(&ch('N'), Mods { shift: true, ..cmd() }, 0),
+            Some(Intent::NewFolder)
+        ));
+        // 不带 Shift 的 Ctrl+N 不等于新建文件夹。
+        assert!(shortcut_intent(&ch('n'), cmd(), 0).is_none());
+    }
+
+    #[test]
+    fn alt_shortcuts_map_to_navigation_and_tabs() {
+        assert!(matches!(shortcut_intent(&InteractionKey::ArrowLeft, alt(), 0), Some(Intent::Back)));
+        assert!(matches!(shortcut_intent(&InteractionKey::ArrowRight, alt(), 0), Some(Intent::Forward)));
+        assert!(matches!(shortcut_intent(&InteractionKey::ArrowUp, alt(), 0), Some(Intent::Up)));
+        assert!(matches!(shortcut_intent(&InteractionKey::ArrowDown, alt(), 0), Some(Intent::OpenFocused)));
+        assert!(matches!(shortcut_intent(&InteractionKey::Enter, alt(), 0), Some(Intent::Properties(None))));
+        for i in 1..=4 {
+            let key = ch(std::char::from_digit(i, 10).unwrap());
+            assert!(matches!(
+                shortcut_intent(&key, alt(), 0),
+                Some(Intent::ActivateTab(n)) if n == (i - 1) as usize
+            ));
+        }
+    }
+
+    #[test]
+    fn shift_delete_asks_for_permanent_delete() {
+        assert!(matches!(
+            shortcut_intent(&InteractionKey::Delete, shift(), 0),
+            Some(Intent::Delete { permanent: true })
+        ));
+        assert!(shortcut_intent(&InteractionKey::Delete, Mods::NONE, 0).is_none());
+    }
+
+    #[test]
+    fn command_works_as_ctrl_on_macos() {
+        let meta = Mods { meta: true, ..Mods::NONE };
+        assert!(matches!(shortcut_intent(&ch('t'), meta, 0), Some(Intent::NewTab(None))));
+        assert!(matches!(
+            shortcut_intent(&ch('N'), Mods { meta: true, shift: true, ..Mods::NONE }, 0),
+            Some(Intent::NewFolder)
+        ));
+    }
+
+    #[test]
+    fn type_ahead_requires_no_modifiers() {
+        assert!(allow_type_ahead(Mods::NONE, 'a'));
+        assert!(allow_type_ahead(Mods::NONE, '7'));
+        assert!(!allow_type_ahead(cmd(), 't'));
+        assert!(!allow_type_ahead(alt(), '1'));
+        assert!(!allow_type_ahead(shift(), 'A'));
+        assert!(!allow_type_ahead(Mods::NONE, ' '));
     }
 }

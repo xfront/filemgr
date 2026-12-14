@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(windows)]
 use std::sync::OnceLock;
 
-use compose::async_rt::{CancelToken, spawn_blocking_cancellable};
+use rustmp::runtime::prelude::{CancelToken, spawnBlockingCancellable};
 
 /// 大文件每积累 4 MiB 报一次进度：消息量可控，肉眼也不会看到进度条卡住。
 const PROGRESS_STEP: u64 = 4 * 1024 * 1024;
@@ -149,7 +149,7 @@ fn take_control(id: u64) -> Option<TransferControl> {
 
 fn push(msg: OpMsg) {
     INBOX.lock().unwrap().push(msg);
-    compose::runtime::post_to_main(|| {});
+    rustmp::runtime::prelude::postMainFromThread(|| {});
 }
 
 pub fn drain() -> Vec<OpMsg> {
@@ -424,7 +424,7 @@ pub fn start_move_at(items: Vec<PathBuf>, dest_dir: PathBuf, policy: ConflictPol
 fn run_op(items: Vec<PathBuf>, dest_dir: PathBuf, policy: ConflictPolicy, move_src: bool, id: u64) {
     let pause = TransferControl::new_pause();
     let worker_pause = pause.clone();
-    let token = spawn_blocking_cancellable(
+    let token = spawnBlockingCancellable(
         move |token| {
             let control = TransferControl {
                 cancel: token,
@@ -870,6 +870,14 @@ pub fn app_data_dir() -> PathBuf {
 /// 索引放在应用数据下；真正的回收项按各系统约定放在源路径同卷的位置。
 pub fn user_data_dir() -> PathBuf {
     app_data_dir().join("Trash")
+}
+
+/// 压缩包解包的暂存目录：把包内选中的条目解到这里，再当作普通复制源粘贴出去。
+///
+/// 每次暂存前会整体清空，所以同一时刻只有一批暂存内容；粘贴完成后残留会留到
+/// 下一次暂存为止，不影响撤销（撤销只删目标副本，不动这里的源）。
+pub fn staging_dir() -> PathBuf {
+    app_data_dir().join("Staging")
 }
 
 /// 兼容旧索引的默认根目录；新记录以 `TrashRecord::root` 为准。

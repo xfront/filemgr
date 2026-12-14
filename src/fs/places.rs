@@ -1,8 +1,17 @@
 //! 位置模型：驱动器、已知文件夹、快速访问、面包屑与地址解析。
 
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use super::entry::{FsEntry, Glyph};
+
+/// 卷枚举结果带 TTL 缓存：Windows 上 `GetVolumeInformationW` / `GetDiskFreeSpaceExW`
+/// 对映射网络盘、空光驱可能等待数秒，而侧栏每次重组都会枚举一遍。缓存后连续
+/// 重组不再重复触发这些同步系统调用（首帧的开销靠跳过慢介质解决）。
+static VOLUME_CACHE: LazyLock<Mutex<Option<(Instant, Vec<Volume>)>>> =
+    LazyLock::new(|| Mutex::new(None));
+const VOLUME_TTL: Duration = Duration::from_secs(30);
 
 /// 一个卷（盘符 / 挂载点）的容量信息。
 #[derive(Clone, Debug)]
@@ -61,8 +70,25 @@ fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// 枚举所有卷。Windows 走 GetLogicalDrives，其它平台返回根目录。
+/// 枚举所有卷（TTL 缓存）。锁的守卫只在取缓存 / 写缓存的语句内存活，
+/// 真正的枚举在锁外做，避免后台线程等待时把 UI 线程卡住。
 pub fn volumes() -> Vec<Volume> {
+    if let Ok(guard) = VOLUME_CACHE.lock() {
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < VOLUME_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = volumes_uncached();
+    if let Ok(mut guard) = VOLUME_CACHE.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+/// 真正枚举卷：Windows 走 GetLogicalDrives，其它平台返回根目录。
+fn volumes_uncached() -> Vec<Volume> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::{
@@ -90,32 +116,40 @@ pub fn volumes() -> Vec<Volume> {
                 DRIVE_RAMDISK => VolumeKind::RamDisk,
                 _ => VolumeKind::Other,
             };
-            // 软盘/光驱未插盘时这两个调用会失败，失败即容量 0、标签空。
-            let mut label_buf = [0u16; 128];
-            let mut fs_buf = [0u16; 32];
-            let mut serial = 0u32;
-            let mut flags = 0u32;
+            // 网络盘 / 光驱 / 可移动盘的这两个调用会等设备响应：映射网络盘掉线、
+            // 空读卡器、空光驱各自都能卡上数秒。侧栏首帧同步枚举，这些介质只显示
+            // 介质类型和盘符，不查标签与容量（total=0），把启动的白屏时间让出来。
             let mut label = String::new();
             let mut fs_name = String::new();
-            if unsafe {
-                GetVolumeInformationW(
-                    wroot.as_ptr(),
-                    label_buf.as_mut_ptr(),
-                    label_buf.len() as u32,
-                    &mut serial,
-                    &mut flags,
-                    &mut flags,
-                    fs_buf.as_mut_ptr(),
-                    fs_buf.len() as u32,
-                )
-            } != 0
-            {
-                label = from_wide(&label_buf);
-                fs_name = from_wide(&fs_buf);
+            let mut total = 0u64;
+            if matches!(kind, VolumeKind::Fixed | VolumeKind::RamDisk) {
+                let mut label_buf = [0u16; 128];
+                let mut fs_buf = [0u16; 32];
+                let mut serial = 0u32;
+                let mut flags = 0u32;
+                if unsafe {
+                    GetVolumeInformationW(
+                        wroot.as_ptr(),
+                        label_buf.as_mut_ptr(),
+                        label_buf.len() as u32,
+                        &mut serial,
+                        &mut flags,
+                        &mut flags,
+                        fs_buf.as_mut_ptr(),
+                        fs_buf.len() as u32,
+                    )
+                } != 0
+                {
+                    label = from_wide(&label_buf);
+                    fs_name = from_wide(&fs_buf);
+                }
+                let (mut _free, mut fixed_total) = (0u64, 0u64);
+                let mut avail = 0u64;
+                unsafe {
+                    GetDiskFreeSpaceExW(wroot.as_ptr(), &mut avail, &mut fixed_total, &mut _free)
+                };
+                total = fixed_total;
             }
-            let (mut _free, mut total) = (0u64, 0u64);
-            let mut avail = 0u64;
-            unsafe { GetDiskFreeSpaceExW(wroot.as_ptr(), &mut avail, &mut total, &mut _free) };
             out.push(Volume {
                 root: PathBuf::from(root),
                 letter: Some(letter),
@@ -429,6 +463,7 @@ pub fn trash_entries() -> Vec<FsEntry> {
                 .unwrap_or_default();
             Some(FsEntry {
                 name: r.name,
+                display_name: None,
                 path,
                 is_dir,
                 is_link: false,
@@ -846,6 +881,28 @@ pub fn open_terminal(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volumes_are_cached_until_ttl() {
+        let sentinel = vec![Volume {
+            root: PathBuf::from("/filemgr-cached-root"),
+            letter: None,
+            label: "cached".into(),
+            fs_name: String::new(),
+            total: 42,
+            kind: VolumeKind::Fixed,
+        }];
+        *VOLUME_CACHE.lock().unwrap() = Some((Instant::now(), sentinel.clone()));
+        let got = volumes();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].root, sentinel[0].root);
+        assert_eq!(got[0].total, 42);
+
+        // 过期后重新枚举，不应再返回哨兵值。
+        *VOLUME_CACHE.lock().unwrap() =
+            Some((Instant::now() - VOLUME_TTL - Duration::from_secs(1), sentinel));
+        assert_ne!(volumes().first().map(|v| v.root.as_path()), Some(Path::new("/filemgr-cached-root")));
+    }
 
     #[test]
     fn address_expands_tilde_and_dollar_home() {

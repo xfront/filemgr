@@ -8,7 +8,8 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
-use compose::async_rt::spawn_blocking;
+use rustmp::desktop::postAppAction;
+use rustmp::runtime::prelude::spawnBlocking;
 
 use crate::fs::{open_with, ops, places, scan};
 use crate::state::{self, ClipKind, MainLazy};
@@ -32,12 +33,19 @@ pub fn dispatch(intent: Intent) {
     RUNNING.set(true);
     let mut changed = false;
     while let Some(next) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
-        let (fx, dirty) = state::with_model(|m| {
+        let (fx, dirty, path_changed) = state::with_model(|m| {
             let before = m.stamp;
+            let before_path = m.tab().path.clone();
             let fx = reducer::reduce(m, next);
-            (fx, m.stamp != before)
+            let after_path = m.tab().path.clone();
+            (fx, m.stamp != before, before_path != after_path)
         });
         changed |= dirty;
+        // 切换目录/标签后视图从头看：滚动位置是视图侧状态，跟随 Model 的路径变化重置。
+        // 滚轮/键盘导航不改路径，所以不会被这里误清。
+        if path_changed {
+            crate::ui::list::reset_scroll();
+        }
         // 效果在模型借用之外跑：里面的任何调用都不可能撞进正在借用的 Model。
         for effect in fx {
             run(effect);
@@ -74,11 +82,40 @@ pub fn pump() {
     }
     // 预览面板的绘制缓存（不是状态，只是给下一帧省一次磁盘读）。
     state::sync_preview();
+    // 后台图标解码完成会翻转 image_cache 纹理：补一次重组让列表用上真实图标。
+    state::sync_icon_epoch();
     dispatch(Intent::FrameTick);
 }
 
 /// 写系统剪贴板。X11 下 `Clipboard` 一 drop 就失去 selection owner，剪贴板管理器
 /// 可能还没读到内容；在后台线程里用 `SetExtLinux::wait_until` 继续服务一小段时间。
+#[cfg(test)]
+mod tests {
+    use crate::mvi::Intent;
+    use crate::state;
+
+    use super::dispatch;
+
+    #[test]
+    fn navigating_to_another_directory_resets_list_scroll() {
+        let _guard = state::UI_TEST_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join("filemgr_scroll_reset_test");
+        let a = root.join("a");
+        let b = root.join("b");
+        let _ = std::fs::create_dir_all(&a);
+        let _ = std::fs::create_dir_all(&b);
+
+        dispatch(Intent::Navigate(a.clone()));
+        crate::ui::list::set_scroll_from_drag(12);
+        assert_eq!(crate::ui::list::scroll_offset(), 12);
+
+        dispatch(Intent::Navigate(b.clone()));
+        assert_eq!(crate::ui::list::scroll_offset(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn write_clipboard(text: String) {
     std::thread::spawn(move || {
@@ -91,7 +128,7 @@ fn write_clipboard(text: String) {
                 .text(text)
                 .map_err(|e| e.to_string())
         })();
-        compose::runtime::post_to_main(move || {
+        rustmp::runtime::prelude::postMainFromThread(move || {
             dispatch(Intent::ExternalDone {
                 what: "复制路径",
                 result,
@@ -102,7 +139,9 @@ fn write_clipboard(text: String) {
 
 #[cfg(not(target_os = "linux"))]
 fn write_clipboard(text: String) {
-    let result = compose::platform::services::clipboard::set_text(&text).map_err(|e| e.to_string());
+    let result = arboard::Clipboard::new()
+        .and_then(|mut c| c.set_text(text))
+        .map_err(|e| e.to_string());
     dispatch(Intent::ExternalDone {
         what: "复制路径",
         result,
@@ -130,6 +169,7 @@ fn run(effect: Effect) {
         Effect::ResumeTransfer { id } => ops::resume_transfer(id),
         Effect::CancelTransfer { id } => ops::cancel(id),
         Effect::DirSize(path) => scan::start_dir_size(path),
+        Effect::HashFile { path, kind } => scan::start_file_hash(path, kind),
         Effect::Transfer {
             id,
             kind,
@@ -141,9 +181,36 @@ fn run(effect: Effect) {
             ClipKind::Cut => ops::start_move_at(items, dest, policy, id),
         },
         Effect::SaveViewMode { mode } => state::save_default_view_mode(mode),
+        Effect::SavePreview(on) => state::save_preview_open(on),
         Effect::CheckConflicts(op) => {
             let conflicts = ops::conflicts(&op.items, &op.dest);
             dispatch(Intent::ConflictsChecked { op, conflicts });
+        }
+        Effect::PickDirectory { title: _ } => {
+            // rustmp 暂未提供原生目录选择框；先取消这次「复制到…」，避免误用当前目录。
+            dispatch(Intent::DirectoryPicked { dir: None });
+        }
+        Effect::StageArchiveItems { archive, entries, dest } => {
+            // 暂存目录每次清空：上一批复制的内容不该留着占磁盘。
+            let _ = std::fs::remove_dir_all(&dest);
+            let worker_dest = dest.clone();
+            crate::fs::spawn_bg_cancellable(
+                move |cancel| {
+                    let result =
+                        crate::fs::archive::extract_to(&archive, &entries, &worker_dest, &cancel);
+                    (result, worker_dest)
+                },
+                move |(result, dir)| match result {
+                    Ok(items) => dispatch(Intent::ArchiveStaged { items, error: None }),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        dispatch(Intent::ArchiveStaged {
+                            items: Vec::new(),
+                            error: Some(e),
+                        });
+                    }
+                },
+            );
         }
         Effect::Rename { from, name } => {
             let result = ops::rename(&from, &name);
@@ -170,58 +237,58 @@ fn run(effect: Effect) {
         // 结果经主线程回投成 Intent；UI 线程只负责改模型和重绘。
         Effect::DeleteToBin { paths } => {
             let count = paths.len();
-            spawn_blocking(
+            spawnBlocking(
                 move || ops::delete_to_recycle_bin(&paths),
                 move |result| dispatch(Intent::DeletedToBin { result, count }),
             );
         }
         Effect::DeleteForever { paths } => {
             let count = paths.len();
-            spawn_blocking(
+            spawnBlocking(
                 move || ops::delete_forever(&paths),
                 move |result| dispatch(Intent::DeletedForever { result, count }),
             );
         }
         Effect::RestoreFromBin { paths } => {
             let count = paths.len();
-            spawn_blocking(
+            spawnBlocking(
                 move || ops::restore_from_trash(&paths),
                 move |result| dispatch(Intent::RestoredFromBin { result, count }),
             );
         }
         Effect::EmptyTrash => {
-            spawn_blocking(ops::empty_trash, move |result| {
+            spawnBlocking(ops::empty_trash, move |result| {
                 dispatch(Intent::EmptiedTrash { result })
             });
         }
         Effect::ApplyStep { step, forward } => {
-            spawn_blocking(
+            spawnBlocking(
                 move || step.apply(forward),
                 move |result| dispatch(Intent::StepApplied { result, forward }),
             );
         }
         // 外部进程可能等窗口关闭、枚举候选要扫系统目录，同样不留在 UI 线程。
         Effect::OpenWithOs { path, what } => {
-            spawn_blocking(
+            spawnBlocking(
                 move || places::open_in_os(&path).map_err(|e| e.to_string()),
                 move |result| dispatch(Intent::ExternalDone { what, result }),
             );
         }
         Effect::ListOpenWithApps { paths } => {
             let query = paths.clone();
-            spawn_blocking(
+            spawnBlocking(
                 move || open_with::candidates(&query),
                 move |apps| dispatch(Intent::OpenWithApps { paths, apps }),
             );
         }
         Effect::LaunchOpenWith { paths, app } => {
-            spawn_blocking(
+            spawnBlocking(
                 move || open_with::open_with_app(&paths, &app).map_err(|e| e.to_string()),
                 move |result| dispatch(Intent::ExternalDone { what: "打开", result }),
             );
         }
         Effect::OpenWithDefault { path, app_id } => {
-            spawn_blocking(
+            spawnBlocking(
                 move || {
                     let app = open_with::app_from_id(&app_id).unwrap_or_else(open_with::system_app);
                     open_with::open_with_app(&[path], &app).map_err(|e| e.to_string())
@@ -233,36 +300,31 @@ fn run(effect: Effect) {
             state::save_default_open_with(&ext, &app_id)
         }
         Effect::Reveal(path) => {
-            spawn_blocking(
+            spawnBlocking(
                 move || places::reveal_in_os(&path).map_err(|e| e.to_string()),
                 move |result| dispatch(Intent::ExternalDone { what: "定位", result }),
             );
         }
         Effect::OpenTerminal(path) => {
-            spawn_blocking(
+            spawnBlocking(
                 move || places::open_terminal(&path).map_err(|e| e.to_string()),
                 move |result| dispatch(Intent::ExternalDone { what: "打开终端", result }),
             );
         }
         // 写失败不影响应用内粘贴，只影响「复制路径」那条乐观提示。
         Effect::WriteClipboard(text) => write_clipboard(text),
-        Effect::Minimize => {
-            if let Some(win) = compose::render::current_window() {
-                compose::render::set_minimized(win, true)
-            }
-        }
-        Effect::SetMaximized(on) => {
-            if let Some(win) = compose::render::current_window() {
-                compose::render::set_maximized(win, on)
-            }
-        }
-        Effect::Close => {
-            if let Some(win) = compose::render::current_window() {
-                compose::render::close_window(win)
-            }
-        }
+        Effect::Minimize => postAppAction(|app, id| {
+            app.minimizeWindow(id);
+        }),
+        Effect::SetMaximized(_) => postAppAction(|app, id| {
+            app.toggleMaximizeWindow(id);
+        }),
+        Effect::Close => postAppAction(|app, id| {
+            app.closeWindow(id);
+        }),
         Effect::ApplyWindowStyle => state::apply_window_style(),
-        Effect::BlurText => compose::input_router::blur(),
+        // rustmp 的输入焦点由组合控件自管，这里不需要全局 blur。
+        Effect::BlurText => {}
         Effect::FocusField(kind) => state::request_field_focus(kind),
         Effect::SetRenameText(text) => state::rename_text().set(text),
         Effect::SetAddressText(text) => {
@@ -270,29 +332,26 @@ fn run(effect: Effect) {
         }
         Effect::SetDark(on) => state::dark_state().set(on),
         Effect::SetTheme(id) => state::set_theme_id(id),
-        Effect::SetLiquidGlass(on) => {
-            compose::material::SetLiquidGlass(on);
-            state::save_liquid_glass(on);
-        }
+        Effect::SetLiquidGlass(on) => state::save_liquid_glass(on),
         Effect::SetLanguage(lang) => crate::i18n::set_lang(&lang),
         Effect::ToastTimer { seq } => {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(2800));
-                compose::runtime::post_to_main(move || dispatch(Intent::ToastExpired { seq }));
+                rustmp::runtime::prelude::postMainFromThread(move || dispatch(Intent::ToastExpired { seq }));
             });
         }
         Effect::DeferTransferFinished { intent, delay_ms } => {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                compose::runtime::post_to_main(move || dispatch(*intent));
+                rustmp::runtime::prelude::postMainFromThread(move || dispatch(*intent));
             });
         }
-        Effect::WakeFrames => compose::async_rt::wake_main(),
+        Effect::WakeFrames => state::bump(),
         Effect::DetectViewport => {
             // 改窗口尺寸只触发重排、不触发重组：面包屑折叠这类「组合期按视口算的分支」
             // 会停在旧尺寸上。必须走 post_to_main——帧驱动里 bump 的那一刻视口还没更新。
             if state::viewport_changed() {
-                compose::runtime::post_to_main(state::bump);
+                rustmp::runtime::prelude::postMainFromThread(state::bump);
             }
         }
     }

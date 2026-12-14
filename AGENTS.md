@@ -81,7 +81,8 @@ src/
 ├── i18n.rs                 内置词典、外部 ini、语言切换状态
 ├── fs/
 │   ├── mod.rs              文件模块出口
-│   ├── archive.rs          压缩包目录树预览（后台枚举 ZIP/TAR）
+│   ├── archive.rs          压缩包目录树预览（后台枚举 ZIP/TAR）+ 解出选中条目
+│   ├── deb_icon.rs         从 .deb 包内提取应用图标（desktop 的 Icon= → PNG/ICO）
 ├── entry.rs            FsEntry、类型/图标/排序/匹配、owner 缓存
 │   ├── format.rs           大小/时间格式化
 │   ├── open_with.rs        系统关联程序与候选枚举
@@ -143,7 +144,7 @@ Paste / DropItems
 关键点：
 
 - 复制按 256 KiB 分块读写，每个 worker 每积累 4 MiB 回投一次 `OpMsg::Progress`，收尾再补一帧。并发消息可能乱序，reducer 用 `max` 保证进度只前进。
-- 后台传输用 `compose::async_rt::spawn_blocking_cancellable`：返回的 `CancelToken` 按 id 登记，UI 按「中止」从 `Effect::CancelTransfer` 取控制柄；worker 每块都查令牌，中止时删半成品、不删源、不进撤销栈。不要自己用裸 `AtomicU64` 管理传输取消。
+- 后台传输仍用 `compose::async_rt::spawn_blocking_cancellable`：返回的 `CancelToken` 按 id 登记，UI 按「中止」从 `Effect::CancelTransfer` 取控制柄；worker 每块都查令牌，中止时删半成品、不删源、不进撤销栈。不要自己用裸 `AtomicU64` 管理传输取消。传输与下面两类预览/图标任务的区别：传输要暂停/继续条件变量与细粒度块进度，沿用 compose 原语；**纯 CPU/IO 密集且无需暂停的批量任务走 `fs::spawn_bg*` 的 Rayon 池**（见下）。
 - 暂停/继续走同一个 `TransferControl` 的 `Condvar`：`PauseTransfer` 只把 worker 停在分块边界、保留已写出的半成品，`ResumeTransfer` 唤醒继续；暂停中的传输再点「中止」也要能立即唤醒退出。UI 控制按钮使用图标：播放=继续、双竖条=暂停、方块=中止；暂停态另显示「已暂停」文字状态，不再绘制按钮文字。
 - 进度由模态对话框 `dialogs::progress_dialog()` 展示，标题栏关闭等同「中止」并回投 `CancelTransfer`；列表底部细条同时保留。小文件可能一帧内传完，`transfer_finished` 用 `Effect::DeferTransferFinished` 把同一回执延后，保证进度框至少可见 `MIN_PROGRESS_VISIBLE_MS`；用户主动中止不等待。新增文案要走 `t()` 并补 `EN_US`。
 - `ConflictPolicy`：`Skip`、`Overwrite`、`KeepBoth`、`CustomName`。无冲突默认 `KeepBoth`。冲突框输入新名字时，若目标目录当前不存在同名项，主按钮显示「重命名」，`CustomName` 按输入名精确落地；若同名项已存在，主按钮显示「替换」，先备份原目标再覆盖。同批次撞名仍自动避让。
@@ -195,17 +196,40 @@ Paste / DropItems
 
 ### 4.6.1 预览 Provider 与进程内插件
 
-`fs/preview.rs` 定义 `PreviewProvider`：`name/priority/load`，只产出 `PreviewData`（文本、图片路径、压缩包树、错误），不接触 compose 控件。内置文本/图片/压缩包都是 Provider；`应用数据目录/preview_plugins/` 下当前平台的原生动态库（`.so`/`.dylib`/`.dll`）也是 Provider，按 `priority` 竞争。插件走 `libloading` 在**进程内**加载，C ABI 导出 `filemgr_preview_abi_version/filemgr_preview_probe/filemgr_preview_load`；输出缓冲区由宿主分配（上限 8 MiB），插件直接 `std::fs` 读目标文件生成 `PreviewData` JSON，不再有沙箱与宿主导入函数。插件与宿主同权限，只能安装可信插件，且必须 `catch_unwind` 防止 panic 跨 ABI 边界。`start()` 在后台线程优先选 Provider，`Msg::Ready` 由 `mvi::pump()` 回投到 `state::apply_preview_data()`，UI 线程不执行插件代码。可编译示例见 `plugins/preview-example/`；规范见 `docs/preview-plugin-abi.md`。
+`fs/preview.rs` 定义 `PreviewProvider`：`name/priority/load(path, cancel)`，只产出 `PreviewData`（文本、图片路径、压缩包树、错误），不接触 compose 控件。内置文本/图片/压缩包/依赖都是 Provider；`应用数据目录/preview_plugins/` 下当前平台的原生动态库（`.so`/`.dylib`/`.dll`）也是 Provider，按 `priority` 竞争。插件走 `libloading` 在**进程内**加载，C ABI 导出 `filemgr_preview_abi_version/filemgr_preview_probe/filemgr_preview_load`；输出缓冲区由宿主分配（上限 8 MiB），插件直接 `std::fs` 读目标文件生成 `PreviewData` JSON，不再有沙箱与宿主导入函数。插件与宿主同权限，只能安装可信插件，且必须 `catch_unwind` 防止 panic 跨 ABI 边界。`start()` 用 `fs::spawn_bg_cancellable`（Rayon 池 + 主线程回投，底层 `CancelToken` 仍是 compose 的）在后台优先选 Provider，`Msg::Ready` 由 `mvi::pump()` 回投到 `state::apply_preview_data()`，UI 线程不执行插件代码。**切文件必须取消旧任务**：`ACTIVE` 注册表存 `(generation, CancelToken)`，`start()` 先 `cancel()` 上一个再递增代数；worker 在选 Provider 前后检查令牌，`done` 回投前用 `is_current(generation)` 丢弃迟到结果（插件 C 调用中途不可中断，靠代数兜底）。`state::sync_preview()` 在焦点离开可预览文件时也调 `cancel()`。长任务（`archive::build_with_cancel`）在 ZIP/TAR/7z/RAR/AppImage 枚举循环里查令牌及时退出。可编译示例见 `plugins/preview-example/`；规范见 `docs/preview-plugin-abi.md`。
 
 ### 4.6.2 图片预览
 
 `compose::material::widgets::Image` 按解码出的原始尺寸等比 contain 居中绘制，不再把像素拉伸到节点矩形；预览面板只给图片一个最大可见区域即可，不要在应用层按固定宽高比算尺寸。列表缩略图同理由控件保证不失真。
 
+文本预览正文用框架的 `SelectableTextMultiline`（只读）：支持拖选、双击全选/选词、Ctrl+C 复制；每行按原样绘制，不折行不省略，短文本也至少占 16 行填满下半区。控件内部必须用 `remember_updated_state(text)` 而非 `remember(|| mutable_state_of(text))` 持有文本——预览生成完成时文本会从「正在生成预览…」变成真实内容，只捕获首次值会让文本/exe 预览永远卡在占位文案。滚动只作用于文本区——面板外层不再 `.VerticalScroll()`，上方图标/文件名/类型/时间保持固定；文本区自己套一个 `.weight(1,true).VerticalScroll()` 容器做纵向滚动，长行由控件内部的 `field_input_state().scroll` 做横向滚动。`ui::input::on_event` 的 `RawEvent::Wheel` 在 `dx != 0` 且该只读文本聚焦时调 `scroll_selectable_text_horizontal()` 并消费事件（内核只处理纵向 dy）；横向滚动上界由绘制回调用真实等宽样式算出并回写。不要固定画 9 行再补「…」。`ui::preview::text_block()` 现在只画「正在解析压缩包…」这类简短状态文本。
+
 框架实现要点：原始尺寸存在 `image_cache` 的**全局线程安全表**（`submit_decoded` 写入、`dimensions()` 任意线程可读），不是 thread_local——否则组合/绘制线程读不到。解码完成没有状态读取者，内核 `frame()` 在 `consume_decoded()` 返回真时必须 `schedule_all_scopes()` 强制重组，否则 Image 的 token/比例停在占位帧、保留缓存一直复用旧矩形。端到端回归见 `compose-material/tests/image_aspect.rs`。
+
+预览面板与 Space 快速查看的文件图标必须走 `ui::preview::preview_icon()`：先调用 `list::shell_icon_for()` 复用跨平台真实图标（`.exe`、`.desktop`、`.app`、链接），取不到才回退 `icons::draw()`。`PreviewMeta` 带 `is_link`，避免组合期重复做链接判定。
+
+可执行文件预览显示动态依赖：内置 `DependencyProvider` 优先于文本 Provider，`fs::deps` 纯 Rust 解析 ELF 的 `DT_NEEDED` / `DT_RPATH` / `DT_RUNPATH` 与 PE 导入表 DLL（`object` + `pelite`），不调用 `ldd` / `objdump` / `dumpbin`，也不加载目标文件。结果复用 `PreviewData::Text`，因此继续支持多行滚动。
+
+真实图标（列表详情/网格、预览）不能把 `b.image()` 直接拉伸到方形节点：统一用 `ui::icons::draw_image_contain()` 按 `image_cache::dimensions()` 算 contain 矩形，非正方形图标也保持原比例；尺寸未就绪时先不画，等 token 翻转后的重组补上。
 
 ### 4.6.3 压缩包预览
 
-`fs/archive.rs` 在后台枚举 ZIP 系（`.zip/.apk/.jar/.aar/.war/.ear`）、TAR 系（`.tar/.tar.gz/.tgz`）和 `.7z`（`sevenz-rust`）的条目；`.rar` 走系统 `7z l -slt`，找不到 `7z/7za/7zz` 时回投词典 key 提示。条目按路径插入目录树并后序汇总各级大小；结果作为 `PreviewData::Archive` 由内置 `ArchiveProvider` 返回，经 `fs::preview` 的 `INBOX` → `mvi::pump()` → `state::apply_preview_data()` 进入视图侧缓存，按路径丢弃过期结果。后台线程不得触碰 `i18n::t()` 或 `MainCell`，错误只回传词典 key，译文在主线程绘制时再取。预览面板用与侧栏导航树一致的箭头/图标/缩进行，并放在独立 `.VerticalScroll()` 容器里（最多 360px 高、组合最多 200 行）；超过 20000 项只解析前 20000 项并提示截断，渲染到 200 行时再提示一次；文件达到 100 MB（十进制，与 `human_size` 的四舍五入显示一致，`>=`）的压缩包在 `build()` 入口直接回带词典 key 的提示，不枚举条目，避免巨型包长时间占后台线程；`supported()` 的扩展名必须覆盖 `glyph_of` 判为 `Glyph::Archive` 的全部后缀，否则预览面板一直等不到回执、卡在「正在解析压缩包…」；目录行点击展开/折叠，展开状态按压缩包路径隔离。
+`fs/archive.rs` 在后台枚举 ZIP 系（`.zip/.apk/.jar/.aar/.war/.ear`）、TAR 系（`.tar/.tar.gz/.tgz`）、`.7z`（`sevenz-rust`）、`.deb` 和 `.AppImage` 的条目：AppImage 用 `appimage::AppImage::open()` 取 ELF runtime 后的 SquashFS 偏移，再用 `backhand` 纯 Rust `CompressionAction`（xz 走 `lzma-rs`、zstd 走 `ruzstd`）枚举节点，不能启用 backhand 的 `xz`/`zstd` C 链接特性；
+`.deb` 是 ar 归档：`find_ar_member()` 自己解析 60 字节头定位 `data.tar.*` 成员（不引 ar 依赖），按后缀选解码器（gz 走 `flate2`、xz 走 `lzma-rs`、zst 走 `ruzstd`、bz2 走 `bzip2`、无后缀裸 tar），再统一交给 `read_tar_from()` 复用 TAR 条目循环（`deb_data_tar()` 是目录预览与包内图标提取的公共入口）；`entry.rs` 把 `deb` 映射为独立的 `Glyph::Deb`，但 `is_archive_preview()` 必须同时包含它，且 `archive::supported()` 仍要接管 `.deb`，否则预览面板卡在「正在解析压缩包…」。
+`.rar` 走系统 `7z l -slt`，找不到 `7z/7za/7zz` 时回投词典 key 提示。条目按路径插入目录树并后序汇总各级大小；结果作为 `PreviewData::Archive` 由内置 `ArchiveProvider` 返回，经 `fs::preview` 的 `INBOX` → `mvi::pump()` → `state::apply_preview_data()` 进入视图侧缓存，按路径丢弃过期结果。后台线程不得触碰 `i18n::t()` 或 `MainCell`，错误只回传词典 key，译文在主线程绘制时再取。预览面板用与侧栏导航树一致的箭头/图标/缩进行，并放在独立 `.VerticalScroll()` 容器里（`ui::preview::archive_tree_node()` 用 `.weight(1.0, true)` 占满分隔线以下的剩余高度，内容少时也撑满不留白、内容多时自身滚动；组合最多 200 行）；超过 20000 项只解析前 20000 项并提示截断，渲染到 200 行时再提示一次；ZIP 条目名用 `decode_zip_name()` 从 `ZipFile::name_raw()` 自己解码：**先 UTF-8，失败再 GBK**（中文 Windows 压缩工具普遍不设 UTF-8 标志位，zip crate 的 `name()`/`enclosed_name()` 会按 CP437 解出乱码）。解码后再走 `archive_parts()` 做安全路径拆分（只取 Normal 段，过滤绝对路径/`.`/`..`）。文件达到 512 MB（十进制，与 `human_size` 的四舍五入显示一致，`>=`）的压缩包在 `build()` 入口直接回带词典 key 的提示，不枚举条目，避免巨型包长时间占后台线程；包内图标提取走独立的 100 MB 上限（`is_oversized_icon`），大包直接回退默认矢量图标，不要跟着放宽——否则大 deb 又会把整份 tar 解包进内存，既卡顿又留下永远不翻转的空白占位；`supported()` 的扩展名必须覆盖 `glyph_of` 判为 `Glyph::Archive` 的全部后缀，否则预览面板一直等不到回执、卡在「正在解析压缩包…」；目录行点击展开/折叠，展开状态按压缩包路径隔离。
+
+### 4.6.4 从压缩包复制到目录
+
+预览面板的压缩包目录树支持多选并复制出来，粘贴到任意目录：
+
+- **多选语义**（`ui/preview.rs` 的 `archive_row`，与资源管理器一致）：普通点击=单选，目录顺带展开/折叠；Ctrl+点击=加选/减选；Shift+点击=从上一次点击处连选。修饰键用 `ui::input::mods()` 读引擎实时状态（点击回调本身不带 modifier）。选中集合与连选锚点存在 `state.rs`（`ARCHIVE_SELECTED` / `ARCHIVE_ANCHOR`，按「压缩包路径 + 条目相对路径 + 是否目录」存），与压缩包展开态同属视图侧缓存，不进 `Model`；焦点离开压缩包时 `clear_archive_selection(None)` 清空。
+- **复制链路**：选中后树上方出现「复制 (N)」「复制到… (N)」两个按钮，行上右键也有「复制 / 复制到…」。两条路都走 `Intent::CopyArchiveSelection` / `Intent::CopyArchiveSelectionTo` → reducer 发 `Effect::StageArchiveItems` → `store` 清空暂存目录后用 `fs::spawn_bg_cancellable` 在 Rayon 池调 `fs::archive::extract_to()` 解包 → 回执 `Intent::ArchiveStaged`：
+  - **「复制」**：暂存路径写进 `m.clip`（`ClipKind::Copy`，压缩包只读所以**不能剪切**）→ 之后 `Intent::Paste` 走完全普通的复制链路（冲突检查、进度框、撤销栈都不用另开一套）。
+  - **「复制到…」**：一步到位。reducer 先发 `Effect::PickDirectory`（compose 的 `NativeDialog::pick_folder_async`，后台线程弹原生目录框，结果经 `post_to_main` 回投 `Intent::DirectoryPicked`）→ 选定目录后解包 → `ArchiveStaged` 里发现待办带了目标目录，就直接发 `Effect::CheckConflicts` 走普通复制的传输链路。目标目录等跨回执的上下文存在 `Model::pending_archive_copy`；用户取消目录框就清掉待办、什么都不做。
+- **预览面板拿不到键盘焦点**：全工程没用 `focusable`，键盘一律走 `ui::input.rs` 的全局 raw_input 路由，所以预览树里按 Ctrl+C 恒被左侧列表的「复制」接管——预览树的复制只能靠按钮或右键菜单，不要指望快捷键。右键菜单项用 `menu::MItem::new(label, menu::Act::…)` + `menu::open_at_cursor(...)`，动作在 `menu::fire()` 里统一 dispatch。
+- **暂存目录**：`fs::ops::staging_dir()` = 应用数据目录下的 `Staging/`，每次暂存前整体清空，所以同一时刻只有一批暂存内容；粘贴后残留留到下次暂存。撤销不受影响（`Copies` 撤销只删目标副本，不动这里的源）。
+- **`fs::archive::extract_to(archive, entries, dest, cancel)`**：`entries` 是「压缩包内规范化路径 + 是否目录」，目录连同子树一起解出；解出保留包内相对路径，因此复制源的文件名就是条目自身的名字，粘贴到目标目录后名字与在压缩包里看到的一致。命中判定是「与选中项完全相等，或位于选中目录之下」。支持 ZIP 系（`.zip/.apk/.jar/.aar/.war/.ear`）、TAR 系（`.tar/.tar.gz/.tgz`）、`.deb`（复用 `deb_data_tar()`）纯 Rust 解出；`.7z` / `.rar` 走系统 `7z x`（先用 `7z l -slt` 拿原始成员名，因为树里的 key 是规范化路径，可能与原名差 `./` 前缀）；其余返回词典 key「暂不支持从该压缩包复制文件」。解出路径只拼普通段，绝对路径与 `..` 都被丢掉。zip 常缺显式目录条目，选中目录时按 `is_dir` 补建。
+- **不支持 AppImage 提取**：`backhand` 没有公开的单文件读取 API，`sevenz-rust` 只有整体解压，所以 `.appimage` 暂不走复制链路。
 
 ### 4.7 多语言
 
@@ -225,6 +249,31 @@ Paste / DropItems
 - Linux 卷枚举要覆盖 `/run/media/<user>/<label>`；Unix 根面包屑标签用 `MAIN_SEPARATOR_STR`。
 - 外部进程统一返回 `std::io::Result`，由调用方提示失败；Windows 用 `explorer.exe`/`wt.exe`，macOS 用 `open`，Linux 用 `xdg-open`/终端候选。
 - 命令行参数用 `args_os()`；字体目录、系统 API 与依赖都按 `cfg(target_os)` 拆分，新增平台分支时三平台都要有实现或明确降级。
+
+### 4.8.1 首帧启动耗时（Windows）
+
+Windows 上窗口创建后到首帧 present 之间的同步工作会表现为白屏，按以下约定压低：
+
+- GPU：`compose-core/src/render/gpu.rs` 在 Windows 只枚举 `DX12|VULKAN` 后端，并请求 `LowPower` 适配器——`Backends::all()` 连 GL/DX11 一起初始化、双显卡强制独显是数秒白屏的主因。其它平台维持全后端。
+- 字体：应用在 `App::content()` 首句调 `fonts::install_text_context()`，宿主 `resumed()` 在 `create_slot()` 之后才检查 `has_text_context()`，已装配就不再扫描系统字体目录/解析大 TTC。不要恢复成无条件 `init_text_context(default_font_collection())`，那会让 Windows 上 `msyh.ttc`/`simsun.ttc` 被解析两遍。
+- 卷枚举：`places::volumes()` 带 30 秒 TTL 缓存，锁只在取/写缓存的短语句内存活；Windows 分支只对 `Fixed`/`RamDisk` 调 `GetVolumeInformationW`/`GetDiskFreeSpaceExW`，网络盘、光驱、可移动盘只显示类型与盘符、容量留 0，避免掉线网络盘和空读卡器的超时拖住首帧。诊断首帧耗时用 `COMPOSE_TRACE_FRAMES=1`。
+
+### 4.8.2 Windows 快捷方式
+
+- `entry::is_link_path()` 是链接判定的唯一来源：Unix symlink 和 Windows `.lnk` 都算。`entry_from()` 必须用它设置 `is_link`，别只看 `DirEntry` 的 symlink 位——Windows 的 `.lnk` 是普通文件，旧写法会让角标完全不出现。
+- 快捷方式显示**目标图标**：Windows 用 `fs::entry::parse_lnk_target()` 读 LNK 的 LinkInfo（LocalBasePath + CommonPathSuffix，必要时退回 StringData 的 RELATIVE_PATH），Unix 用 `read_link()`；解析出的目标再走 `glyph_of(ext, is_dir)`。不初始化 COM，后台扫描线程可安全调用。
+- 角标用 `icons::draw_link_badge()`：所有快捷方式和符号链接**统一在左下角画白底方块 + 蓝色实心折箭头**（用户提供的角标图，形状见 `LINK_BADGE_*`）；Windows `.lnk` 和 Unix symlink 不再区分，不要退回右下角圆形主题色徽标。详情行、网格格子、侧栏树行都通过它绘制。
+- 文件图标提取是**跨平台**的，统一入口是 `fs::shell_icon::{icon_for_path, icon_for_shortcut}`；公共层负责 `IconCache` 缓存、`link_target()` 链接解析、`submit_rgba()` 与 token 翻转，各平台只实现 `platform_rgba()`。列表详情行/网格格子/预览组合期拿 `(image_id, token)`，draw 回调优先 `icons::draw_image_contain()`，失败回退 `icons::draw()` 矢量图标。`image_cache::has()` 就绪后必须翻转 token，否则保留模式缓存不重画首次纹理。`wants_shell_icon()` 决定哪些条目尝试真实图标：链接、`Glyph::Exec`、`.AppImage`、`.deb`、Unix 的 `.desktop` 与 `.app`。
+- 图标缓存分两级：进程内 `PATH_CACHE`/`LINK_CACHE` 存 `image_id`；**系统临时目录** `std::env::temp_dir()/filemgr-icon-cache/` 下的磁盘缓存存解码后的 RGBA8，跨进程复用（实测命中 ~100µs，重新 mmap+解析+解 PNG ~17ms）。格式 `magic(8)+mtime_secs(u64)+mtime_nanos(u32)+len(u64)+w(u32)+h(u32)+RGBA`，键为路径哈希；指纹不符或文件损坏一律当未命中。写缓存先写临时文件再 `rename`（Windows 先删旧目标），失败静默降级。只在解析成功时回写，失败不入盘（Unix 内存缓存空结果、Windows 留待重试的语义不变）。缓存逻辑做成 `*_in(dir, …)` 便于测试，测试用独立临时目录。
+- `.msi` 用项目自带的 `assets/msi_icon.png`（用户提供的 Windows Installer 图标，93×73 RGBA），`shell_icon.rs` 的 `is_msi_path()` 命中后直接返回 `MSI_ICON` 解码结果，不走 PE/Shell/主题查找也不写磁盘缓存，保证各平台显示一致。`entry.rs` 仍把 `msi` 归到 `Glyph::Exec` 让 `wants_shell_icon()` 尝试真实图标。
+- **首次提取走后台线程，组合期绝不阻塞**：`PATH_CACHE.cached_async()` 未命中时只登记占位 `Icon{id, token:0}` 立即返回，`in_flight` 去重用同一占位 id；`fs::spawn_bg`（Rayon 池）里读磁盘缓存/mmap 解析/解 PNG，`done` 回主线程 `submit_decoded`。框架 `Kernel::frame` 每帧 `consume_decoded()` → `schedule_all_scopes()` 触发重组，`ready()` 见 `has(id)` 把 token 翻成 1 → DrawCmd 指纹变化重绘真实图标。绝不能在 `icon_for_path()` 里同步 mmap/解析大 exe，否则打开含大量 exe 的目录会卡顿。链接的目标解析很轻，`icon_for_shortcut()` 仍可同步走 `cached()`。异步链路靠 `drain_main_tasks()` + `consume_decoded()` 在单测里驱动，无需真实内核。
+- **后台任务统一走 Rayon 共享池**：`fs/mod.rs` 的 `spawn_bg(f, done)` / `spawn_bg_cancellable(f, done) -> CancelToken` 把 CPU/IO 密集任务丢进 `rayon::spawn` 全局工作窃取池，`done` 经 `post_to_main` 回 GUI 线程。本工程没开 tokio/async-std feature，compose 的 `spawn_blocking` 会退化成每任务一个 `std::thread::spawn`（几十个 exe 就是几十个线程），所以预览与图标提取一律用 Rayon（本机实测 12 核全用上）。worker 里绝不碰 `MainCell`；取消仍用 compose 的 `CancelToken`（只是 `Arc<AtomicBool>`）。需要暂停/继续的传输任务例外，仍走 `spawn_blocking_cancellable`。
+- Windows PE（`.exe` / `.dll` / `.mun`）**三平台统一用 `fs::pe_icon::rgba()` 的纯 pelite 实现**，不依赖 `icoextract_rs`、不调 Windows API/Shell：用 `pelite::FileMap` **mmap** 文件（绝不 `fs::read` 整个文件，否则几百 MB 的安装包会让打开目录卡死），分别按 `pe64::PeFile` / `pe32::PeFile` 解析（位数是文件固有的，pelite 无自动判别入口，不能写死 pe64）。自己宽容解析 group icon：遍历 `Name::GROUP_ICON` 目录，取语言子目录第一份 data 的原始字节，按头的 count 读条目并**允许多余尾部字节**——pelite 的 `GroupIcon::new()` 要求长度精确等于 `6+count*14`，会漏掉极点五笔这类 exe，所以不能直接用 `resources.icons()`。图像在 `RT_ICON/<id>` 下，收集所有帧按面积降序逐个拼单帧 ICO、`image` 解码成 RGBA8，第一张成功的就是结果（兼顾 PNG 压缩帧与 BMP 帧）。Windows 的非 PE 目标（快捷方式目标、`.msi` 等）才用 `SHGetFileInfoW` + `DrawIconEx` 画进 32bpp DIB；不要直接 `GetIconInfo` + `GetDIBits`（拿不到 alpha）。
+- `.AppImage` 也**三平台统一读取**：`fs::appimage_icon::rgba()` 用 `appimage-rs` 纯 Rust 解包 type-2 镜像；位图交 `image` crate，SVG/SVGZ 交 `resvg` 等比光栅化（不超过 256px）。Unix 上 `.DirIcon` 常是**链式符号链接**（`.DirIcon -> app.png -> usr/share/icons/.../app.png`），必须按链接目标逐层解包（最多 5 层），只解包 `.DirIcon` 会拿到悬空链接。Windows 上 `appimage-rs` 的符号链接解包是空操作，改为只解包 `*.desktop` 与 `*.png/*.svg/*.svgz`，按 `Icon=` 名字挑真实图标文件。不调 `unsquashfs`、FUSE 或发行版工具，也不扫整个 SquashFS；取不到才回退矢量字形。
+- `.deb` 的**默认矢量图标是独立的 `Glyph::Deb`**（红色文档 + 封带），不再复用 ZIP 的 `Glyph::Archive`；`entry::is_archive_preview()` 把两者都归入压缩包预览与「压缩包」分类，预览面板才不会丢掉 deb 的目录树。真实图标由 `fs::deb_icon::rgba()` 在 Rayon 池里提取：复用 `archive::deb_data_tar()` 解出 `data.tar.*`，读 `usr/share/applications/*.desktop` 的 `Icon=`，在 `usr/share/icons/hicolor/<size>/apps/` 与 `usr/share/pixmaps/` 下匹配同名 PNG/ICO（优先 `apps/` 与接近 128px 的目录），解码后走公共缓存与 token 翻转；匹配不到回退平台图标，再不到才回退矢量字形。`shell_icon.rs` 的 `is_deb_path()` 命中后才走这条链路，不要为 deb 扫系统主题目录。
+- **真实图标取不到必须回退矢量字形，不能留空白**：`shell_icon::icon_for_path()` 首次组合只登记占位 `Icon{id, token:0}`，位图要等后台解码完成才就绪；提取失败时占位会一直留着（token 永不翻转）。因此绘制一律走 `ui::icons::draw_entry_icon()`：它先看 `image_cache::dimensions(id)`，没有就画 `icons::draw()` 的矢量字形。列表详情行、网格格子、预览面板都只用这个入口，不要直接调 `draw_image_contain()`（它尺寸未就绪时直接返回，什么都不画）。同理 `shell_icon::icon_for_path()` 对超限压缩包直接返回 `None`，让 UI 走矢量字形而不是登记占位。
+- Unix：PE 文件同样走 `fs::pe_icon::rgba()`；其余 `.desktop` 解析 `Icon=`、ELF 用 freedesktop 主题里的 `application-x-executable`，macOS `.app` 读 `Contents/Resources/*.icns` 并经 `sips` 转 PNG。链接目标由公共 `link_target()` 统一解析（含相对路径），图标主题搜索失败会缓存空结果，避免每次重组重复扫盘。
+- `.lnk` 在列表里**隐藏扩展名**：`entry_from()` 把显示名去掉 `.lnk`/`.LNK` 后缀，`path` 仍是真实路径。
 
 ## 5. 线程模型
 

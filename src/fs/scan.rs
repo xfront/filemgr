@@ -57,6 +57,12 @@ pub enum ScanMsg {
     },
     /// 目录大小统计结果（右键「计算大小」按需触发）。
     DirSize { path: PathBuf, size: u64 },
+    /// 右键「校验和」的单文件结果。
+    Hash {
+        path: PathBuf,
+        kind: super::hash::HashKind,
+        value: Result<String, String>,
+    },
     /// 递归搜索结果（分批回投，`done` 表示遍历结束）。
     Search {
         token: u64,
@@ -69,7 +75,7 @@ pub enum ScanMsg {
 fn push(msg: ScanMsg) {
     INBOX.lock().unwrap().push(msg);
     // 唤醒宿主继续泵帧，结果才会被 drain。
-    compose::runtime::post_to_main(|| {});
+    rustmp::runtime::prelude::postMainFromThread(|| {});
 }
 
 /// 取出并清空待处理消息（只在 UI 线程调用）。
@@ -121,6 +127,15 @@ pub fn start_scan_at(token: u64, owner: u64, path: &Path, show_hidden: bool) {
             error,
         });
     });
+}
+
+/// 后台计算单个文件的摘要（右键菜单「校验和」）。
+pub fn start_file_hash(path: PathBuf, kind: super::hash::HashKind) {
+    let worker_path = path.clone();
+    super::spawn_bg(
+        move || super::hash::hash_file(&worker_path, kind),
+        move |value| push(ScanMsg::Hash { path, kind, value }),
+    );
 }
 
 /// 按需统计目录大小（右键菜单 / 详情面板「计算大小」）。

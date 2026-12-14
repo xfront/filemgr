@@ -35,6 +35,11 @@ pub enum Effect {
     },
     /// 右键「计算大小」。
     DirSize(PathBuf),
+    /// 右键「校验和」：后台计算单个文件的摘要，结果经 `HashResult` 回投。
+    HashFile {
+        path: PathBuf,
+        kind: crate::fs::hash::HashKind,
+    },
     /// 后台复制 / 移动。
     Transfer {
         id: u64,
@@ -59,8 +64,20 @@ pub enum Effect {
     SaveViewMode {
         mode: ViewMode,
     },
+    /// 记住预览窗格的开关状态，下次启动沿用。
+    SavePreview(bool),
     /// 粘贴前先看看目标目录有没有重名（读盘，所以是效果不是归约）。
     CheckConflicts(PendingOp),
+    /// 把压缩包内选中的条目解包到暂存目录，供后续复制粘贴。
+    StageArchiveItems {
+        archive: PathBuf,
+        entries: Vec<crate::fs::archive::ExtractEntry>,
+        dest: PathBuf,
+    },
+    /// 弹系统目录选择框；回执走 `Intent::DirectoryPicked`。
+    PickDirectory {
+        title: String,
+    },
 
     // ── 同步文件操作（结果回投成 Intent）────────────────────
     Rename {

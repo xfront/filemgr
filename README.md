@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-`filemgr` is a Windows 11-style multi-tab file manager written in Rust with `compose-rs`. It aims to be fast, predictable and pleasant to use, with state kept in one model and side effects handled explicitly.
+`filemgr` is a Windows 11-style multi-tab file manager written in Rust with [`rustmp`](../rustmp). It aims to be fast, predictable and pleasant to use, with state kept in one model and side effects handled explicitly.
 
 ### Features
 
@@ -14,8 +14,10 @@
 - In-view drag and drop: drop onto a folder or a directory in the left navigation tree to move it there, hold `Ctrl` to copy; target highlight, cursor ghost and hint are supported, including multi-select
 - Search with recursive search (`F3`) and type-ahead navigation
 - "Open with" dialog with system defaults, saved defaults, MIME-aware ranking and app search
+- Right-click **Checksum** submenu to compute MD5 / SHA-256 for selected files
 - Light / dark themes, accent themes, Liquid Glass effect and editable `zh_CN` / `en_US` translations
 - Custom frameless window shell on Windows and Linux; native title bar on macOS
+- System tray with show / hide / quit actions (left-click restores the window)
 
 ### Screenshots
 
@@ -30,7 +32,7 @@
 ### Requirements
 
 - Rust 1.85+ (edition 2024)
-- Dependencies are fetched from crates.io; no sibling checkout is needed. When working on the framework itself, point the `compose` dependency in `Cargo.toml` at your local `compose-rs/crates/rustmp`.
+- The UI is built on the sibling `../rustmp` workspace (rustmp-material3 for widgets, rustmp-extra for compound controls, rustmp-desktop for the window shell). Other dependencies come from crates.io.
 
 ### Platform notes
 

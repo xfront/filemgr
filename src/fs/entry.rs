@@ -23,6 +23,94 @@ pub fn is_link_path(path: &Path) -> bool {
     false
 }
 
+/// 解析 Windows `.lnk` 的目标路径，让快捷方式显示目标类型的图标。
+/// 只读 LNK 二进制里的 LinkInfo（LocalBasePath + CommonPathSuffix），
+/// 不初始化 COM：后台扫描线程也能安全调用，交叉编译时无需 ole32 vtable。
+#[cfg(windows)]
+fn lnk_target(path: &Path) -> Option<PathBuf> {
+    let data = std::fs::read(path).ok()?;
+    parse_lnk_target(&data, path)
+}
+
+/// 纯解析：给一段 LNK 字节和它自身路径，返回目标路径。
+/// 与文件读取解耦，便于在非 Windows 上用合成字节测试。
+#[cfg(any(windows, test))]
+pub(crate) fn parse_lnk_target(data: &[u8], path: &Path) -> Option<PathBuf> {
+    if data.len() < 76 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
+    if header_size != 0x4C {
+        return None;
+    }
+    let flags = u32::from_le_bytes(data[20..24].try_into().ok()?);
+    const HAS_LINK_TARGET_ID_LIST: u32 = 0x01;
+    const HAS_LINK_INFO: u32 = 0x02;
+    const HAS_NAME: u32 = 0x04;
+    const HAS_RELATIVE_PATH: u32 = 0x08;
+    const IS_UNICODE: u32 = 0x80;
+    const VOLUME_ID_AND_LOCAL_BASE_PATH: u32 = 0x01;
+
+    let mut off = 76usize;
+    if flags & HAS_LINK_TARGET_ID_LIST != 0 {
+        let n = u16::from_le_bytes(data.get(off..off + 2)?.try_into().ok()?) as usize;
+        off = off.checked_add(2 + n)?;
+    }
+
+    let mut target = None;
+    if flags & HAS_LINK_INFO != 0 {
+        let size = u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?) as usize;
+        let info = data.get(off..off.checked_add(size)?)?;
+        if info.len() >= 0x20 {
+            let link_flags = u32::from_le_bytes(info[8..12].try_into().ok()?);
+            if link_flags & VOLUME_ID_AND_LOCAL_BASE_PATH != 0 {
+                let base_off = u32::from_le_bytes(info[16..20].try_into().ok()?) as usize;
+                let suffix_off = u32::from_le_bytes(info[24..28].try_into().ok()?) as usize;
+                let cstr = |start: usize| -> Option<String> {
+                    let slice = info.get(start..)?;
+                    let end = slice.iter().position(|&b| b == 0)?;
+                    Some(String::from_utf8_lossy(&slice[..end]).into_owned())
+                };
+                if let (Some(base), Some(suffix)) = (cstr(base_off), cstr(suffix_off)) {
+                    target = Some(PathBuf::from(format!("{base}{suffix}")));
+                }
+            }
+        }
+        off = off.checked_add(size)?;
+    }
+
+    // LinkInfo 没给绝对路径时退回 StringData 的 RELATIVE_PATH（相对 .lnk 所在目录）。
+    let read_str = |off: &mut usize| -> Option<String> {
+        let count = u16::from_le_bytes(data.get(*off..*off + 2)?.try_into().ok()?) as usize;
+        *off += 2;
+        let n = if flags & IS_UNICODE != 0 { count * 2 } else { count };
+        let bytes = data.get(*off..*off + n)?;
+        *off += n;
+        Some(if flags & IS_UNICODE != 0 {
+            let wide: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&wide)
+        } else {
+            String::from_utf8_lossy(bytes).into_owned()
+        })
+    };
+    if target.is_none() {
+        if flags & HAS_NAME != 0 {
+            let _ = read_str(&mut off);
+        }
+        if flags & HAS_RELATIVE_PATH != 0 {
+            if let Some(rel) = read_str(&mut off) {
+                if !rel.is_empty() {
+                    return Some(path.parent()?.join(rel));
+                }
+            }
+        }
+    }
+    target
+}
+
 #[cfg(unix)]
 /// 同一目录里 uid 高度重复，用户名查询（getpwuid）按 uid 缓存一次即可。
 /// 后台扫描线程也会读，因此用 Mutex 共享，而不是每线程一份。
@@ -33,6 +121,9 @@ static OWNER_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashM
 #[derive(Clone, Debug)]
 pub struct FsEntry {
     pub name: String,
+    /// 展示名：Linux `.desktop` 显示应用名（如「火焰截图」），Windows `.lnk` 去后缀。
+    /// 为 None 时回退到 `name`；真实文件名/重命名/路径仍用 `name`。
+    pub display_name: Option<String>,
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_link: bool,
@@ -64,6 +155,7 @@ impl FsEntry {
         let mtime_ms = std::fs::metadata(&path).map(|m| mtime_of(&m)).unwrap_or(0);
         Self {
             name: name.to_string(),
+            display_name: None,
             path,
             is_dir: true,
             is_link: false,
@@ -79,6 +171,11 @@ impl FsEntry {
             size_known: false,
             glyph: None,
         }
+    }
+
+    /// 列表/网格展示用的名称；普通文件就是文件名，`.desktop` 为应用显示名。
+    pub fn display_name(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.name)
     }
 
     pub fn kind(&self) -> Glyph {
@@ -114,6 +211,8 @@ pub enum Glyph {
     Text,
     Code,
     Archive,
+    /// Debian 软件包：默认矢量图标与 ZIP 区分，并支持从包内提取真实应用图标。
+    Deb,
     Exec,
     Pdf,
     Word,
@@ -143,9 +242,9 @@ pub fn glyph_of(ext: &str, is_dir: bool) -> Glyph {
             Glyph::Music
         }
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "ts_video" => Glyph::Video,
-        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" | "apk" | "jar" => {
-            Glyph::Archive
-        }
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" | "apk" | "jar"
+        | "appimage" => Glyph::Archive,
+        "deb" => Glyph::Deb,
         "iso" => Glyph::Disk,
         "exe" | "msi" | "app" | "com" => Glyph::Exec,
         "pdf" => Glyph::Pdf,
@@ -156,6 +255,12 @@ pub fn glyph_of(ext: &str, is_dir: bool) -> Glyph {
         "lnk" => Glyph::Unknown,
         _ => Glyph::Unknown,
     }
+}
+
+/// 预览面板按压缩包目录树展示的图标类型：普通压缩包与 Debian 包。
+/// deb 有独立字形，但仍复用同一套压缩包目录预览。
+pub fn is_archive_preview(g: Glyph) -> bool {
+    matches!(g, Glyph::Archive | Glyph::Deb)
 }
 
 pub fn type_name_of(ext: &str) -> String {
@@ -176,7 +281,7 @@ pub fn type_name_of(ext: &str) -> String {
             "音频文件"
         }
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" => "视频文件",
-        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" => "压缩文件",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "cab" | "deb" => "压缩文件",
         "iso" => "光盘映像文件",
         "apk" | "jar" => "Java/Android 归档",
         "exe" => "应用程序",
@@ -266,22 +371,22 @@ pub fn cmp_entries(a: &FsEntry, b: &FsEntry, spec: SortSpec) -> Ordering {
         };
     }
     let o = match spec.key {
-        SortKey::Name => cmp_nat(&a.name, &b.name),
+        SortKey::Name => cmp_nat(a.display_name(), b.display_name()),
         SortKey::Modified => a.mtime_ms.cmp(&b.mtime_ms),
-        SortKey::Type => {
-            cmp_nat(&a.type_name(), &b.type_name()).then_with(|| cmp_nat(&a.name, &b.name))
-        }
+        SortKey::Type => cmp_nat(&a.type_name(), &b.type_name())
+            .then_with(|| cmp_nat(a.display_name(), b.display_name())),
         SortKey::Size => {
             let (sa, sb) = (
                 if a.size_known { a.size } else { 0 },
                 if b.size_known { b.size } else { 0 },
             );
-            sa.cmp(&sb).then_with(|| cmp_nat(&a.name, &b.name))
+            sa.cmp(&sb)
+                .then_with(|| cmp_nat(a.display_name(), b.display_name()))
         }
-        SortKey::Permissions => {
-            cmp_nat(&a.permissions, &b.permissions).then_with(|| cmp_nat(&a.name, &b.name))
-        }
-        SortKey::Owner => cmp_nat(&a.owner, &b.owner).then_with(|| cmp_nat(&a.name, &b.name)),
+        SortKey::Permissions => cmp_nat(&a.permissions, &b.permissions)
+            .then_with(|| cmp_nat(a.display_name(), b.display_name())),
+        SortKey::Owner => cmp_nat(&a.owner, &b.owner)
+            .then_with(|| cmp_nat(a.display_name(), b.display_name())),
     };
     if spec.asc { o } else { o.reverse() }
 }
@@ -329,7 +434,7 @@ impl Category {
             Self::Image => e.kind() == Glyph::Picture,
             Self::Music => e.kind() == Glyph::Music,
             Self::Video => e.kind() == Glyph::Video,
-            Self::Archive => e.kind() == Glyph::Archive,
+            Self::Archive => is_archive_preview(e.kind()),
             Self::Exec => e.kind() == Glyph::Exec,
         }
     }
@@ -347,9 +452,11 @@ pub fn matches_query(e: &FsEntry, query: &str) -> bool {
         } else {
             q.clone()
         };
-        return glob_match(&pat, &e.name.to_lowercase());
+        return glob_match(&pat, &e.name.to_lowercase())
+            || e.display_name.as_deref().is_some_and(|d| glob_match(&pat, &d.to_lowercase()));
     }
     e.name.to_lowercase().contains(&q)
+        || e.display_name.as_deref().is_some_and(|d| d.to_lowercase().contains(&q))
 }
 
 pub fn glob_match(pattern: &str, text: &str) -> bool {
@@ -541,10 +648,66 @@ pub fn permissions_of(md: &std::fs::Metadata) -> String {
     }
 }
 
+/// 解析 `.desktop` 的 `[Desktop Entry]` 段里的应用显示名，供列表/桌面对齐 Linux 桌面。
+/// 只取 `[Desktop Entry]` 主段，跳过后面的 `[Desktop Action ...]` 子段（那些 Name 是动作名）；
+/// 按当前语言优先 `Name[<lang>]`（如 `Name[zh_CN]`），再回退到无后缀的 `Name=`。
+/// 纯文件读取，不碰 MainCell，可在后台扫描线程调用。
+pub fn desktop_display_name(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let lang = std::env::var("LANG")
+        .ok()
+        .and_then(|v| v.split('.').next().map(|s| s.to_string()))
+        .unwrap_or_default();
+    let mut in_entry = false;
+    let mut plain = None;
+    let mut localized = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Name=") {
+            let v = rest.trim();
+            if !v.is_empty() && plain.is_none() {
+                plain = Some(v.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("Name[") {
+            if let Some((tag, value)) = rest.split_once("]=") {
+                let v = value.trim();
+                if v.is_empty() {
+                    continue;
+                }
+                if !lang.is_empty() && tag == lang {
+                    localized = Some(v.to_string());
+                } else if tag == "zh_CN" && localized.is_none() {
+                    localized = Some(v.to_string());
+                }
+            }
+        }
+        if localized.is_some() {
+            break;
+        }
+    }
+    localized.or(plain)
+}
+
 /// 从 `std::fs::DirEntry` 构造条目（`fill_metadata` 走一次 metadata 系统调用）。
 pub fn entry_from(de: &std::fs::DirEntry) -> FsEntry {
     let path = de.path();
-    let name = de.file_name().to_string_lossy().into_owned();
+    let raw_name = de.file_name().to_string_lossy().into_owned();
+    // Windows 资源管理器对 .lnk 隐藏扩展名：显示「idea64」而不是「idea64.lnk」。
+    #[cfg(windows)]
+    let name = raw_name
+        .strip_suffix(".lnk")
+        .or_else(|| raw_name.strip_suffix(".LNK"))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| raw_name.clone());
+    #[cfg(not(windows))]
+    let name = raw_name;
     let md = de.metadata();
     // DirEntry::metadata() 在 Unix 上不跟随符号链接：/bin、/lib 这类「指向目录的链接」
     // 会被当成文件；侧栏 child_dirs 用 path.is_dir() 跟随链接，两边就对不上了。
@@ -571,10 +734,28 @@ pub fn entry_from(de: &std::fs::DirEntry) -> FsEntry {
         }
         None => (0, 0),
     };
-    let is_link = md
-        .as_ref()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false);
+    let is_link = is_link_path(&path);
+    // 快捷方式显示目标的图标：Windows .lnk 解析目标，Unix 符号链接读 link 目标。
+    // 目标不存在时退回按 .lnk 自身扩展名（Unknown），不会让列表崩掉。
+    let link_glyph = if is_link {
+        #[cfg(windows)]
+        let target = if ext.eq_ignore_ascii_case("lnk") {
+            lnk_target(&path)
+        } else {
+            std::fs::read_link(&path).ok()
+        };
+        #[cfg(unix)]
+        let target = std::fs::read_link(&path).ok();
+        target.and_then(|t| {
+            let t_ext = t
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            Some(glyph_of(&t_ext, t.is_dir()))
+        })
+    } else {
+        None
+    };
     let hidden = is_hidden(&path, &name);
     let created_ms = info
         .and_then(|m| m.created().ok())
@@ -583,8 +764,15 @@ pub fn entry_from(de: &std::fs::DirEntry) -> FsEntry {
         .unwrap_or(0);
     let owner = info.map(|m| owner_of(&path, m)).unwrap_or_default();
     let permissions = info.map(permissions_of).unwrap_or_default();
+    // Linux 桌面上 .desktop 显示应用名（Name[zh_CN] / Name=），Windows .lnk 已去掉后缀。
+    let desktop_name = if ext == "desktop" {
+        desktop_display_name(&path)
+    } else {
+        None
+    };
     FsEntry {
         name,
+        display_name: desktop_name,
         path,
         is_dir,
         is_link,
@@ -598,7 +786,7 @@ pub fn entry_from(de: &std::fs::DirEntry) -> FsEntry {
         virtual_item: false,
         virtual_type: None,
         size_known: !is_dir,
-        glyph: None,
+        glyph: link_glyph,
     }
 }
 
@@ -623,4 +811,61 @@ fn is_hidden(path: &Path, name: &str) -> bool {
 #[cfg(not(windows))]
 fn is_hidden(_path: &Path, name: &str) -> bool {
     name.starts_with('.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 合成一个只含 LinkInfo 的最小 LNK：LocalBasePath = "C:\\Users\\me\\Project"，
+    /// CommonPathSuffix = ".lnk" 之外的目标后缀，拼出完整目标路径。
+    #[test]
+    fn parse_lnk_target_reads_local_base_path_and_suffix() {
+        let mut data = vec![0u8; 76];
+        data[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        // flags: HasLinkInfo
+        data[20..24].copy_from_slice(&0x02u32.to_le_bytes());
+        // LinkInfo 从偏移 76 开始，长度 0x40。
+        let info_off = 76usize;
+        let mut info = vec![0u8; 0x40];
+        info[0..4].copy_from_slice(&(0x40u32).to_le_bytes());
+        info[4..8].copy_from_slice(&(0x1Cu32).to_le_bytes());
+        let base = b"C:\\Users\\me\\Project\0";
+        let suffix = b"\\bin\\app.exe\0";
+        // link_flags: VolumeIDAndLocalBasePath
+        info[8..12].copy_from_slice(&0x01u32.to_le_bytes());
+        let base_off = 0x1Cusize;
+        let suffix_off = base_off + base.len();
+        info[16..20].copy_from_slice(&(base_off as u32).to_le_bytes());
+        info[24..28].copy_from_slice(&(suffix_off as u32).to_le_bytes());
+        info[base_off..base_off + base.len()].copy_from_slice(base);
+        info[suffix_off..suffix_off + suffix.len()].copy_from_slice(suffix);
+        data.extend_from_slice(&info);
+
+        // 只检查解析到的目标路径：这个合成字节序列里 LinkInfo 是有效的。
+        let got = parse_lnk_target(&data, Path::new("C:/Desktop/shortcut.lnk"));
+        assert!(got.is_some(), "应解析出目标路径");
+        let s = got.unwrap().to_string_lossy().into_owned();
+        assert!(s.contains("Project"), "目标应含 LocalBasePath：{s}");
+        assert!(s.contains("app.exe"), "目标应含 CommonPathSuffix：{s}");
+        assert_eq!(info_off, 76, "LinkInfo 偏移固定");
+    }
+
+    #[test]
+    fn desktop_display_name_prefers_localized_and_ignores_actions() {
+        let dir = std::env::temp_dir().join(format!("filemgr-desktop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("org.flameshot.Flameshot.desktop");
+        std::fs::write(
+            &file,
+            "[Desktop Entry]\nName=Flameshot\nName[zh_CN]=火焰截图\nIcon=org.flameshot.Flameshot\n\
+             [Desktop Action config]\nName=Configure\nName[zh_CN]=配置\n",
+        )
+        .unwrap();
+        let got = desktop_display_name(&file).expect("应解析出应用显示名");
+        assert_eq!(got, "火焰截图");
+        assert_eq!(desktop_display_name(&dir.join("missing.desktop")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

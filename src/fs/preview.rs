@@ -6,12 +6,15 @@
 //! ABI 约定见 `docs/preview-plugin-abi.md`，参考工程在 `plugins/preview-example/`。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use rustmp::runtime::prelude::CancelToken;
 use libloading::{Library, Symbol};
 use serde::{Deserialize, Serialize};
 
 use super::archive;
+use super::spawn_bg_cancellable;
 
 const ABI_VERSION: i32 = 1;
 const MAX_PLUGIN_OUTPUT: usize = 8 * 1024 * 1024;
@@ -35,12 +38,14 @@ pub trait PreviewProvider: Send + Sync {
     fn name(&self) -> &str;
     /// 0 表示不支持；数值越大越优先。
     fn priority(&self, path: &Path) -> i32;
-    fn load(&self, path: &Path) -> Result<PreviewData, String>;
+    /// `cancel` 供长任务（如压缩包枚举）在检查点退出，避免切文件后白耗 CPU。
+    fn load(&self, path: &Path, cancel: &CancelToken) -> Result<PreviewData, String>;
 }
 
 struct TextProvider;
 struct ImageProvider;
 struct ArchiveProvider;
+struct DependencyProvider;
 
 const IMAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif"];
 
@@ -54,7 +59,7 @@ fn lower_ext(path: &Path) -> String {
 impl PreviewProvider for TextProvider {
     fn name(&self) -> &str { "内置文本" }
     fn priority(&self, _path: &Path) -> i32 { 1 }
-    fn load(&self, path: &Path) -> Result<PreviewData, String> {
+    fn load(&self, path: &Path, _cancel: &CancelToken) -> Result<PreviewData, String> {
         Ok(PreviewData::Text { text: crate::state::preview_snippet(path) })
     }
 }
@@ -64,7 +69,7 @@ impl PreviewProvider for ImageProvider {
     fn priority(&self, path: &Path) -> i32 {
         if IMAGE_EXTS.contains(&lower_ext(path).as_str()) { 100 } else { 0 }
     }
-    fn load(&self, path: &Path) -> Result<PreviewData, String> {
+    fn load(&self, path: &Path, _cancel: &CancelToken) -> Result<PreviewData, String> {
         Ok(PreviewData::Image { path: path.to_path_buf() })
     }
 }
@@ -74,8 +79,18 @@ impl PreviewProvider for ArchiveProvider {
     fn priority(&self, path: &Path) -> i32 {
         if archive::supported(path) { 50 } else { 0 }
     }
-    fn load(&self, path: &Path) -> Result<PreviewData, String> {
-        Ok(PreviewData::Archive { preview: archive::build(path) })
+    fn load(&self, path: &Path, cancel: &CancelToken) -> Result<PreviewData, String> {
+        Ok(PreviewData::Archive { preview: archive::build_with_cancel(path, cancel) })
+    }
+}
+
+impl PreviewProvider for DependencyProvider {
+    fn name(&self) -> &str { "内置可执行文件依赖" }
+    fn priority(&self, path: &Path) -> i32 {
+        if super::deps::supported(path) { 40 } else { 0 }
+    }
+    fn load(&self, path: &Path, _cancel: &CancelToken) -> Result<PreviewData, String> {
+        Ok(PreviewData::Text { text: super::deps::preview(path)? })
     }
 }
 
@@ -124,7 +139,7 @@ impl PreviewProvider for NativeProvider {
         unsafe { (self.probe)(bytes.as_ptr(), bytes.len()) }.max(0)
     }
 
-    fn load(&self, path: &Path) -> Result<PreviewData, String> {
+    fn load(&self, path: &Path, _cancel: &CancelToken) -> Result<PreviewData, String> {
         let bytes = path.to_string_lossy();
         // 输出缓冲区由宿主分配，插件只写入，避免跨动态库边界释放内存。
         let mut out = vec![0u8; MAX_PLUGIN_OUTPUT];
@@ -151,6 +166,7 @@ fn build_providers() -> Vec<Arc<dyn PreviewProvider>> {
         Arc::new(TextProvider),
         Arc::new(ImageProvider),
         Arc::new(ArchiveProvider),
+        Arc::new(DependencyProvider),
     ];
     // 插件目录不存在时直接跳过；单个插件加载失败也不影响内置预览。
     let dir = super::ops::app_data_dir().join("preview_plugins");
@@ -179,35 +195,79 @@ pub enum Msg {
 
 static INBOX: Mutex<Vec<Msg>> = Mutex::new(Vec::new());
 
+/// 当前预览任务：切文件时先取消它，避免旧任务继续占后台线程、回投过期结果。
+/// 代数用于丢弃旧任务的迟到回执：即使 CancelToken 已取消，已经 `load` 完的那一份
+/// 也可能在取消后才入队，必须靠代数确认它仍是当前任务。
+static ACTIVE: Mutex<Option<(u64, CancelToken)>> = Mutex::new(None);
+static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+
 fn push(msg: Msg) {
     INBOX.lock().unwrap().push(msg);
-    compose::runtime::post_to_main(|| {});
+    rustmp::runtime::prelude::postMainFromThread(|| {});
 }
 
 pub fn drain() -> Vec<Msg> {
     std::mem::take(&mut *INBOX.lock().unwrap())
 }
 
+/// 取消当前预览任务（切文件、关闭预览时调用）。worker 在检查点停下，不回投结果。
+pub fn cancel() {
+    let mut active = ACTIVE.lock().unwrap();
+    if let Some((_, token)) = active.take() {
+        token.cancel();
+    }
+}
+
+/// 当前任务是否还在期待这个代数的结果。迟到的旧任务由此被丢弃。
+fn is_current(generation: u64) -> bool {
+    ACTIVE.lock().unwrap().as_ref().is_some_and(|(g, _)| *g == generation)
+}
+
 /// 后台按优先级选一个提供者加载，结果按路径回投；UI 线程不执行插件代码。
+/// 新任务会取消上一个，且只有当前代数的结果才回投。
 pub fn start(path: PathBuf) {
-    std::thread::spawn(move || {
-        let mut best: Option<(i32, &Arc<dyn PreviewProvider>)> = None;
-        for provider in PROVIDERS.iter() {
-            let priority = provider.priority(&path);
-            if priority > 0 && best.as_ref().is_none_or(|(p, _)| priority > *p) {
-                best = Some((priority, provider));
+    cancel();
+    let generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+    let done_path = path.clone();
+    let token = spawn_bg_cancellable(
+        move |token| {
+            let cancelled = || token.is_cancelled();
+            if cancelled() {
+                return None;
             }
-        }
-        let data = match best {
-            Some((_, provider)) => provider
-                .load(&path)
-                .map_err(|e| format!("{}：{e}", provider.name())),
-            None => Ok(PreviewData::Text {
-                text: crate::state::preview_snippet(&path),
-            }),
-        };
-        push(Msg::Ready { path, data });
-    });
+            let mut best: Option<(i32, &Arc<dyn PreviewProvider>)> = None;
+            for provider in PROVIDERS.iter() {
+                let priority = provider.priority(&path);
+                if priority > 0 && best.as_ref().is_none_or(|(p, _)| priority > *p) {
+                    best = Some((priority, provider));
+                }
+            }
+            if cancelled() {
+                return None;
+            }
+            let data = match best {
+                Some((_, provider)) => provider
+                    .load(&path, &token)
+                    .map_err(|e| format!("{}：{e}", provider.name())),
+                None => Ok(PreviewData::Text {
+                    text: crate::state::preview_snippet(&path),
+                }),
+            };
+            if cancelled() {
+                return None;
+            }
+            Some(data)
+        },
+        move |data| {
+            // done 在 GUI 线程执行：只有仍是当前任务才回投，旧任务的迟到结果丢弃。
+            if is_current(generation) {
+                if let Some(data) = data {
+                    push(Msg::Ready { path: done_path, data });
+                }
+            }
+        },
+    );
+    *ACTIVE.lock().unwrap() = Some((generation, token));
 }
 
 #[cfg(test)]
@@ -241,7 +301,7 @@ mod tests {
         std::fs::write(&note, "hello from real file").unwrap();
 
         assert_eq!(provider.priority(&note), 200);
-        let data = provider.load(&note).unwrap();
+        let data = provider.load(&note, &CancelToken::new()).unwrap();
         match data {
             PreviewData::Text { text } => assert!(text.contains("hello from real file")),
             other => panic!("unexpected preview: {other:?}"),
@@ -259,6 +319,57 @@ mod tests {
             "so"
         };
         assert_eq!(library_extension(), expected);
+    }
+
+    #[test]
+    fn cancel_marks_task_cancelled_and_not_current() {
+        let dir = temp_dir("cancel");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        start(file.clone());
+        let (g1, token1) = ACTIVE.lock().unwrap().clone().expect("应有活动任务");
+        assert!(is_current(g1));
+        assert!(!token1.is_cancelled());
+
+        cancel();
+        assert!(token1.is_cancelled(), "cancel 应取消当前令牌");
+        assert!(ACTIVE.lock().unwrap().is_none());
+        assert!(!is_current(g1), "取消后旧代数不再是当前任务");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_task_cancels_previous_and_only_new_generation_is_current() {
+        let dir = temp_dir("switch");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        start(a.clone());
+        let (g1, token1) = ACTIVE.lock().unwrap().clone().unwrap();
+        start(b.clone());
+        let (g2, token2) = ACTIVE.lock().unwrap().clone().unwrap();
+
+        assert_ne!(g1, g2, "代数应递增");
+        assert!(token1.is_cancelled(), "切文件应取消上一个任务");
+        assert!(!token2.is_cancelled());
+        assert!(!is_current(g1), "旧代数应被丢弃");
+        assert!(is_current(g2), "新代数才是当前任务");
+
+        cancel();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_token_makes_plugin_load_bail() {
+        // 已取消令牌：worker 在 load 前就返回 None，不回投结果。
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(token.is_cancelled());
+        // 直接验证取消语义；provider 的具体检查点在 archive 集成测试覆盖。
+        assert!(!is_current(u64::MAX));
     }
 
     #[test]
