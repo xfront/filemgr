@@ -1,8 +1,8 @@
 [package]
 name = "filemgr"
-version = "0.1.0"
+version = "0.1.3"
 edition = "2024"
-description = "Win11 风格多标签文件管理器（基于 compose-rs）"
+description = "Win11 风格多标签文件管理器（基于 rustmp）"
 license = "MIT"
 publish = false
 
@@ -13,19 +13,43 @@ name = "filemgr"
 path = "src/main.rs"
 
 [dependencies]
-compose = { package = "rustmp", version = "0.1.8" }
-#compose = { package = "rustmp", path = "../compose-rs/crates/rustmp" }
+# 界面基于同级 rustmp 工作区（Material3 / foundation / desktop 全量 API）。
+#rustmp = { path = "../rustmp/rustmp" }
+rustmp = "0.1.9"
 # 与 compose 同一版本，仅用于装配应用本地字体集合（见 src/fonts.rs）。
 valo = "0.27"
 # 预览区枚举压缩包目录结构与各级大小。
 zip = "9"
+# ZIP 条目名：UTF-8 不行时按 GBK 解码（中文 Windows 打的压缩包普遍用 GBK）。
+encoding_rs = "0.8"
 tar = "0.4"
 flate2 = "1"
+# .deb（ar 归档）里 data.tar.bz2 成员的解码器。
+bzip2 = "0.6"
 sevenz-rust = "0.6"
 # 进程内预览插件：动态加载原生 cdylib，插件与宿主同进程同权限。
 libloading = "0.9"
+# 预览里读取 ELF DT_NEEDED / PE 导入表 DLL；PE 图标也用 pelite 读资源。
+object = "0.41"
+pelite = "0.10"
+# 后台 CPU 密集任务（压缩包预览、目录图标提取）用共享工作窃取池，避免每任务一线程。
+rayon = "1"
+# 跨平台读取 type-2 AppImage 里的 .DirIcon（PNG 或 SVG）。
+appimage-rs = "=0.1.0"
+# AppImage 目录树预览：纯 Rust SquashFS 读取，避免 xz/zstd 链接 C 库。
+backhand = { version = "=0.25.0", default-features = false, features = ["gzip", "lzo", "lz4"] }
+lzma-rs = "0.3"
+ruzstd = "0.9"
+resvg = { version = "0.51", default-features = false, features = ["svgz"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+devicons = "0.6"
+# 右键菜单计算文件摘要。
+md-5 = "0.11"
+sha2 = "0.11"
+# 系统剪贴板（Linux 用 SetExtLinux 保活 selection owner）。
+arboard = { version = "3.7", features = ["wayland-data-control"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
@@ -34,6 +58,7 @@ winres = "0.1"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -47,10 +72,6 @@ windows-sys = { version = "0.101", features = [
 # POSIX 卷容量（statvfs）。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-# Linux 剪贴板所有权：需要 arboard 的 SetExtLinux 让内容在 drop 前被管理器读到。
-[target.'cfg(target_os = "linux")'.dependencies]
-arboard = { version = "3.7", features = ["wayland-data-control"] }
 
 [profile.dev]
 opt-level = 1

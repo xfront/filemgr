@@ -11,13 +11,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::fs::entry::{FsEntry, SortKey, matches_query, sort_indices};
+use crate::fs::hash::HashKind;
 use crate::fs::open_with::{self as open_with_fs, OpenWithApp};
 use crate::fs::ops::{self, ConflictPolicy, UndoStep};
 use crate::fs::places;
 use crate::i18n::t;
 use crate::state::{
-    ClipKind, ConflictReq, Field, Model, OpenWithReq, Progress, Tab, ViewMode, is_home, is_this_pc,
-    is_trash, is_virtual,
+    ClipKind, ConflictReq, Field, HashDialog, HashRow, MenuState, Model, OpenWithReq,
+    PendingArchiveCopy, Progress, Tab, ViewMode, is_home, is_this_pc, is_trash, is_virtual,
 };
 
 use super::intent::PendingOp;
@@ -36,6 +37,7 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
         Intent::ClickRow { .. }
         | Intent::Marquee { .. }
         | Intent::SelectPath(_)
+        | Intent::FocusPath(_)
         | Intent::ClearSelection => {
             m.focus_scroll = false;
         }
@@ -83,6 +85,11 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
             fx.push(Effect::WriteClipboard(text));
             fx
         }
+        Intent::CopyText(text) => {
+            let mut fx = toast(m, t("已复制"));
+            fx.push(Effect::WriteClipboard(text));
+            fx
+        }
         Intent::Back => back(m),
         Intent::Forward => forward(m),
         Intent::Up => up(m),
@@ -107,7 +114,7 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
             touch(m);
             vec![Effect::SaveViewMode { mode: v }]
         }
-        Intent::ZoomReset => set_view(m, ViewMode::Details),
+        Intent::ZoomReset => set_view(m, ViewMode::LargeIcons),
         Intent::SetCategory(c) => {
             m.tab_mut().category = c;
             rebuild(m)
@@ -118,7 +125,7 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
         Intent::TogglePreview => {
             m.show_preview = !m.show_preview;
             touch(m);
-            Vec::new()
+            vec![Effect::SavePreview(m.show_preview)]
         }
         Intent::ToggleDark => {
             m.dark = !m.dark;
@@ -130,6 +137,16 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
         Intent::SetLanguage(lang) => vec![Effect::SetLanguage(lang)],
         Intent::ClickRow { row, ctrl, shift } => click_row(m, row, ctrl, shift),
         Intent::SelectPath(p) => select_only(m, p),
+        Intent::FocusPath(p) => {
+            m.tab_mut().focus = Some(p);
+            touch(m);
+            Vec::new()
+        }
+        Intent::WheelScrolled => {
+            // 滚轮是用户主动定位，关掉键盘焦点跟随，避免下一帧被拽回焦点行。
+            m.focus_scroll = false;
+            Vec::new()
+        }
         Intent::ClearSelection => {
             let tab = m.tab_mut();
             tab.selected.clear();
@@ -162,6 +179,14 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
         Intent::EndAddress { apply, text } => end_address(m, apply, text),
         Intent::CopySelection { cut } => copy_selection(m, cut),
         Intent::Paste => paste(m),
+        Intent::CopyArchiveSelection { archive, entries } => {
+            copy_archive_selection(m, archive.clone(), entries.clone(), false)
+        }
+        Intent::CopyArchiveSelectionTo { archive, entries } => {
+            copy_archive_selection(m, archive.clone(), entries.clone(), true)
+        }
+        Intent::DirectoryPicked { dir } => directory_picked(m, dir.clone()),
+        Intent::ArchiveStaged { items, error } => archive_staged(m, items.clone(), error.clone()),
         Intent::DropItems { kind, items, dest } => drop_items(m, kind, items, dest),
         Intent::ConflictsChecked { op, conflicts } => conflicts_checked(m, op, conflicts),
         Intent::Delete { permanent } => delete(m, permanent),
@@ -172,7 +197,15 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
             }
             vec![Effect::RestoreFromBin { paths }]
         }
-        Intent::EmptyTrash => vec![Effect::EmptyTrash],
+        Intent::EmptyTrash => {
+            // 空路径列表表示「清空整个回收站」，复用 purge 确认对话框；确认后才发 Effect。
+            if is_trash(&m.tab().path) {
+                m.purge = Some(Vec::new());
+                m.quick_look = None;
+                touch(m);
+            }
+            Vec::new()
+        }
         Intent::NewFolder => create(m, "新建文件夹", true, true),
         Intent::NewFile { name } => create(m, &name, false, false),
         Intent::Properties(p) => show_props(m, p),
@@ -183,6 +216,27 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
         }
         Intent::QuickLook => quick_look(m),
         Intent::ComputeSize(p) => compute_size(m, p),
+        Intent::ComputeHash { paths, kind } => compute_hash(m, paths, kind),
+        Intent::CloseHash => {
+            m.hashes = None;
+            touch(m);
+            Vec::new()
+        }
+        Intent::OpenMenu { pos, sections } => {
+            m.menu = MenuState {
+                open: true,
+                pos,
+                sections,
+                ..MenuState::default()
+            };
+            touch(m);
+            Vec::new()
+        }
+        Intent::CloseMenu => {
+            m.menu = MenuState::default();
+            touch(m);
+            Vec::new()
+        }
         Intent::Undo => step(m, false),
         Intent::Redo => step(m, true),
         Intent::Escape => escape(m),
@@ -229,6 +283,7 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
             touch(m);
             Vec::new()
         }
+        Intent::HashResult { path, kind, value } => hash_result(m, path, kind, value),
         Intent::SearchHits {
             token,
             hits,
@@ -1050,11 +1105,45 @@ fn begin_rename(m: &mut Model, row: usize) -> Vec<Effect> {
     vec![Effect::SetRenameText(name), Effect::FocusField(Field::Rename)]
 }
 
+/// 改名目标名校验：返回错误文案的词典 key，`None` 表示合法。
+/// 纯函数，不碰文件系统；冲突检查用当前标签页已扫描到的条目，避免 UI 线程做 IO。
+pub(crate) fn validate_rename_name(
+    name: &str,
+    from: &Path,
+    entries: &[FsEntry],
+) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        return Some("名称不能为空");
+    }
+    if name.trim() != name {
+        return Some("名称不能首尾带空格");
+    }
+    if name == "." || name == ".." {
+        return Some("名称包含非法字符");
+    }
+    if name.chars().any(|c| {
+        matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0')
+    }) {
+        return Some("名称包含非法字符");
+    }
+    // 单个普通分量才算合法名字：`../x`、`a/b`、绝对路径都不允许逃出当前目录。
+    let p = Path::new(name);
+    if p.is_absolute() || p.components().count() != 1 {
+        return Some("名称不能包含路径");
+    }
+    let Some(parent) = from.parent() else { return None };
+    let target = parent.join(name);
+    // 同目录的名字唯一，与类型无关；不把自己算作冲突。
+    if entries.iter().any(|e| e.path != from && e.path == target) {
+        return Some("已存在同名项目");
+    }
+    None
+}
+
 fn commit_rename(m: &mut Model, path: PathBuf, new_name: String) -> Vec<Effect> {
-    let mut fx = vec![Effect::BlurText];
+    let mut fx = Vec::new();
     let old = {
-        let tab = m.tab_mut();
-        tab.renaming = None;
+        let tab = m.tab();
         tab.index_of(&path)
             .and_then(|row| tab.row(row).cloned())
             .and_then(|e| {
@@ -1064,8 +1153,13 @@ fn commit_rename(m: &mut Model, path: PathBuf, new_name: String) -> Vec<Effect> 
                 Some((e.path, e.name, e.is_dir))
             })
     };
-    touch(m);
-    let Some((path, prev, is_dir)) = old else { return fx };
+    let Some((path, prev, is_dir)) = old else {
+        // 目标已被过滤/重排到不可见，或没有实际变化：安静收尾。
+        m.tab_mut().renaming = None;
+        touch(m);
+        fx.push(Effect::BlurText);
+        return fx;
+    };
     // Win11 默认隐藏扩展名：编辑框全选后直接敲新名会连扩展名一起替掉，
     // 这里补回原来的后缀，避免改完变成「未知类型」。点文件和文件夹（project.v1）不补。
     let target = match prev.rsplit_once('.') {
@@ -1075,8 +1169,22 @@ fn commit_rename(m: &mut Model, path: PathBuf, new_name: String) -> Vec<Effect> 
         _ => new_name,
     };
     if target == prev {
+        m.tab_mut().renaming = None;
+        touch(m);
+        fx.push(Effect::BlurText);
         return fx;
     }
+    // 校验失败：保留改名态和已输入的文本，提示后重新聚焦，用户可直接改。
+    let error = validate_rename_name(&target, &path, &m.tab().entries);
+    if let Some(key) = error {
+        fx.extend(toast(m, t(key)));
+        fx.push(Effect::FocusField(Field::Rename));
+        touch(m);
+        return fx;
+    }
+    m.tab_mut().renaming = None;
+    touch(m);
+    fx.push(Effect::BlurText);
     fx.push(Effect::Rename {
         from: path,
         name: target,
@@ -1136,6 +1244,89 @@ fn copy_selection(m: &mut Model, cut: bool) -> Vec<Effect> {
     let word = if cut { "已剪切" } else { "已复制" };
     let mut fx = vec![Effect::WriteClipboard(text)];
     fx.extend(toast(m, word.into()));
+    fx
+}
+
+/// 预览面板复制压缩包内选中的条目：先解包到暂存目录，回执再把暂存路径放进剪贴板。
+///
+/// 压缩包是只读的，不能「剪切」；暂存路径进 `m.clip` 后，粘贴完全走普通复制的链路，
+/// 冲突检查、进度框、撤销栈都不用另开一套。
+/// `to_directory` 为真时先弹目录选择框，选定后解包并直接复制到该目录。
+fn copy_archive_selection(
+    m: &mut Model,
+    archive: PathBuf,
+    entries: Vec<crate::fs::archive::ExtractEntry>,
+    to_directory: bool,
+) -> Vec<Effect> {
+    if m.progress.is_some() || m.conflict.is_some() {
+        return Vec::new();
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    m.pending_archive_copy = Some(PendingArchiveCopy {
+        archive,
+        entries,
+        target: None,
+    });
+    if to_directory {
+        return vec![Effect::PickDirectory {
+            title: t("选择目标目录"),
+        }];
+    }
+    stage_pending(m)
+}
+
+/// 解包到暂存目录：条目与目标都从待办里取。
+fn stage_pending(m: &mut Model) -> Vec<Effect> {
+    let Some(p) = m.pending_archive_copy.clone() else {
+        return Vec::new();
+    };
+    vec![Effect::StageArchiveItems {
+        archive: p.archive,
+        entries: p.entries,
+        dest: ops::staging_dir(),
+    }]
+}
+
+/// 目录选择框回执：选定后立刻解包；用户取消就放弃这次复制。
+fn directory_picked(m: &mut Model, dir: Option<PathBuf>) -> Vec<Effect> {
+    let Some(dir) = dir else {
+        m.pending_archive_copy = None;
+        return Vec::new();
+    };
+    if let Some(p) = m.pending_archive_copy.as_mut() {
+        p.target = Some(dir);
+    }
+    stage_pending(m)
+}
+
+/// 压缩包解包回执：暂存路径进剪贴板，或直接复制到先前选定的目标目录。
+fn archive_staged(m: &mut Model, items: Vec<PathBuf>, error: Option<String>) -> Vec<Effect> {
+    let pending = m.pending_archive_copy.take();
+    if let Some(err) = error {
+        return toast(m, err);
+    }
+    if items.is_empty() {
+        return toast(m, t("没有可复制的条目"));
+    }
+    // 选了目标目录：直接复制过去，冲突检查与传输都走普通复制的链路。
+    if let Some(target) = pending.as_ref().and_then(|p| p.target.clone()) {
+        let op = PendingOp {
+            kind: ClipKind::Copy,
+            items,
+            dest: target,
+        };
+        return vec![Effect::CheckConflicts(op)];
+    }
+    let text = items
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    m.clip = Some((ClipKind::Copy, items));
+    let mut fx = vec![Effect::WriteClipboard(text)];
+    fx.extend(toast(m, t("已复制")));
     fx
 }
 
@@ -1278,12 +1469,55 @@ fn create(m: &mut Model, name: &str, is_dir: bool, rename_after: bool) -> Vec<Ef
 fn renamed(m: &mut Model, from: PathBuf, result: Result<PathBuf, String>) -> Vec<Effect> {
     match result {
         Ok(to) => {
-            m.undo.push(UndoStep::Renames(vec![(from, to)]));
+            m.undo.push(UndoStep::Renames(vec![(from.clone(), to.clone())]));
             m.redo.clear();
-            reload(m)
+            rename_in_place(m, &from, &to);
+            touch(m);
+            Vec::new()
         }
         Err(e) => toast(m, format!("重命名失败：{e}")),
     }
+}
+
+/// 改名成功后原地更新当前页而不是整页重建：焦点、选中集、搜索/筛选、
+/// 滚动位置都留着，预览由帧泵的 `sync_preview` 跟随新焦点自动刷新。
+fn rename_in_place(m: &mut Model, from: &Path, to: &Path) {
+    let tab = m.tab_mut();
+    if let Some(e) = tab.entries.iter_mut().find(|e| e.path == from) {
+        let name = to.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| e.name.clone());
+        e.path = to.to_path_buf();
+        // 扩展名决定图标与类型文案，改名后必须跟着变；目录没有扩展名。
+        e.ext = if e.is_dir {
+            String::new()
+        } else {
+            to.extension()
+                .map(|x| x.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        e.name = name.clone();
+        // Unix 下点开头算隐藏项，改名后隐藏属性也要跟上。
+        // Windows 的隐藏位来自文件属性，改名不会改变它，保持原值即可。
+        #[cfg(unix)]
+        {
+            e.hidden = name.starts_with('.');
+        }
+        #[cfg(not(unix))]
+        let _ = name;
+    }
+    let selected = std::mem::take(&mut tab.selected);
+    tab.selected = selected
+        .into_iter()
+        .map(|p| if p == from { to.to_path_buf() } else { p })
+        .collect();
+    if tab.focus.as_deref() == Some(from) {
+        tab.focus = Some(to.to_path_buf());
+    }
+    if tab.pending_rename.as_deref() == Some(from) {
+        tab.pending_rename = Some(to.to_path_buf());
+    }
+    rebuild_tab(tab);
 }
 
 fn created(
@@ -1484,17 +1718,65 @@ fn compute_size(m: &mut Model, mut paths: Vec<PathBuf>) -> Vec<Effect> {
     fx
 }
 
+/// 右键「校验和」：先开结果对话框，再逐文件发后台任务；回执按完成顺序追加。
+fn compute_hash(m: &mut Model, mut paths: Vec<PathBuf>, kind: HashKind) -> Vec<Effect> {
+    if paths.is_empty() {
+        paths = selected(m);
+    }
+    // 目录没有单一摘要：压缩包整体算文件，普通目录直接跳过。
+    paths.retain(|p| p.is_file());
+    if paths.is_empty() {
+        return toast(m, t("请先选择文件"));
+    }
+    m.hashes = Some(HashDialog {
+        kind,
+        rows: Vec::new(),
+        total: paths.len(),
+    });
+    let mut fx = toast(m, format!("正在计算 {}…", kind.label()));
+    fx.extend(paths.into_iter().map(|path| Effect::HashFile { path, kind }));
+    fx
+}
+
+/// 后台摘要回执：只收当前对话框同算法的那一批，过期的迟到结果直接丢弃。
+fn hash_result(
+    m: &mut Model,
+    path: PathBuf,
+    kind: HashKind,
+    value: Result<String, String>,
+) -> Vec<Effect> {
+    let Some(dialog) = m.hashes.as_mut() else {
+        return Vec::new();
+    };
+    if dialog.kind != kind {
+        return Vec::new();
+    }
+    dialog.rows.push(HashRow { path, value });
+    touch(m);
+    Vec::new()
+}
+
 fn answer_purge(m: &mut Model, yes: bool) -> Vec<Effect> {
     let paths = m.purge.take();
     touch(m);
-    match (yes, paths) {
-        (true, Some(paths)) => vec![Effect::DeleteForever { paths }],
-        _ => Vec::new(),
+    if !yes {
+        return Vec::new();
+    }
+    match paths {
+        // 空列表是「清空回收站」确认，走专门的 EmptyTrash 效果。
+        Some(paths) if paths.is_empty() => vec![Effect::EmptyTrash],
+        Some(paths) => vec![Effect::DeleteForever { paths }],
+        None => Vec::new(),
     }
 }
 
 /// Esc 逐层退出：浮层 → 地址栏编辑 → 搜索词。
 fn escape(m: &mut Model) -> Vec<Effect> {
+    if m.menu.open {
+        m.menu = MenuState::default();
+        touch(m);
+        return Vec::new();
+    }
     if m.tab().renaming.is_some() {
         m.tab_mut().renaming = None;
         touch(m);
@@ -1513,6 +1795,11 @@ fn escape(m: &mut Model) -> Vec<Effect> {
     }
     if m.open_with.is_some() {
         m.open_with = None;
+        touch(m);
+        return Vec::new();
+    }
+    if m.hashes.is_some() {
+        m.hashes = None;
         touch(m);
         return Vec::new();
     }
@@ -1628,11 +1915,113 @@ mod tests {
         m
     }
 
+    fn file_entry(name: &str, path: PathBuf) -> FsEntry {
+        FsEntry {
+            name: name.to_string(),
+            display_name: None,
+            path,
+            is_dir: false,
+            is_link: false,
+            hidden: false,
+            size: 10,
+            mtime_ms: 0,
+            created_ms: 0,
+            owner: String::new(),
+            permissions: String::new(),
+            ext: Path::new(name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default(),
+            virtual_item: false,
+            virtual_type: None,
+            size_known: true,
+            glyph: None,
+        }
+    }
+
+    #[test]
+    fn validate_rename_name_rejects_unsafe_names() {
+        let from = Path::new("/tmp/dir/a.txt");
+        let entries = vec![
+            file_entry("a.txt", PathBuf::from("/tmp/dir/a.txt")),
+            file_entry("b.txt", PathBuf::from("/tmp/dir/b.txt")),
+        ];
+        assert_eq!(validate_rename_name("", from, &entries), Some("名称不能为空"));
+        assert_eq!(validate_rename_name("   ", from, &entries), Some("名称不能为空"));
+        assert_eq!(validate_rename_name(" x ", from, &entries), Some("名称不能首尾带空格"));
+        assert_eq!(validate_rename_name("..", from, &entries), Some("名称包含非法字符"));
+        assert_eq!(validate_rename_name("a/b", from, &entries), Some("名称包含非法字符"));
+        assert_eq!(validate_rename_name("a:b", from, &entries), Some("名称包含非法字符"));
+        assert_eq!(validate_rename_name("b.txt", from, &entries), Some("已存在同名项目"));
+        assert_eq!(validate_rename_name("c.txt", from, &entries), None);
+    }
+
+    #[test]
+    fn commit_rename_keeps_editing_on_invalid_name() {
+        let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
+        let mut m = empty_model();
+        let tab = m.tab_mut();
+        tab.entries.push(file_entry("a.txt", PathBuf::from("/tmp/dir/a.txt")));
+        tab.entries.push(file_entry("b.txt", PathBuf::from("/tmp/dir/b.txt")));
+        tab.view = vec![0, 1];
+        assert!(!begin_rename(&mut m, 0).is_empty());
+        let fx = commit_rename(&mut m, PathBuf::from("/tmp/dir/a.txt"), "b.txt".into());
+        assert_eq!(m.tab().renaming, Some(PathBuf::from("/tmp/dir/a.txt")));
+        assert!(fx.iter().any(|e| matches!(e, Effect::FocusField(Field::Rename))));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Rename { .. })));
+    }
+
+    #[test]
+    fn renamed_in_place_keeps_focus_selection_and_updates_ext() {
+        let mut m = empty_model();
+        let tab = m.tab_mut();
+        tab.path = PathBuf::from("/tmp/dir");
+        tab.entries.push(file_entry("a.txt", PathBuf::from("/tmp/dir/a.txt")));
+        tab.entries.push(file_entry("b.md", PathBuf::from("/tmp/dir/b.md")));
+        tab.view = vec![0, 1];
+        tab.focus = Some(PathBuf::from("/tmp/dir/a.txt"));
+        tab.selected.insert(PathBuf::from("/tmp/dir/a.txt"));
+        let fx = renamed(
+            &mut m,
+            PathBuf::from("/tmp/dir/a.txt"),
+            Ok(PathBuf::from("/tmp/dir/a.rs")),
+        );
+        assert!(fx.is_empty());
+        let tab = m.tab();
+        assert_eq!(tab.focus.as_deref(), Some(Path::new("/tmp/dir/a.rs")));
+        assert!(tab.selected.contains(&PathBuf::from("/tmp/dir/a.rs")));
+        assert!(!tab.selected.contains(&PathBuf::from("/tmp/dir/a.txt")));
+        let e = tab.entries.iter().find(|e| e.path == Path::new("/tmp/dir/a.rs")).unwrap();
+        assert_eq!(e.name, "a.rs");
+        assert_eq!(e.ext, "rs");
+    }
+
+    #[test]
+    fn focus_path_keeps_multi_selection() {
+        let mut m = empty_model();
+        let a = PathBuf::from("/tmp/a");
+        let b = PathBuf::from("/tmp/b");
+        m.tab_mut().selected.insert(a.clone());
+        m.tab_mut().selected.insert(b.clone());
+        reduce(&mut m, Intent::FocusPath(b.clone()));
+        assert_eq!(m.tab().selected.len(), 2);
+        assert_eq!(m.tab().focus.as_deref(), Some(b.as_path()));
+    }
+
     #[test]
     fn begin_rename_ignores_missing_row() {
         let mut m = empty_model();
         assert!(begin_rename(&mut m, 0).is_empty());
         assert_eq!(m.tab().renaming, None);
+    }
+
+    #[test]
+    fn toggle_preview_emits_persist_effect() {
+        let mut m = empty_model();
+        let before = m.show_preview;
+        let fx = reduce(&mut m, Intent::TogglePreview);
+        assert_eq!(m.show_preview, !before);
+        assert!(matches!(fx.as_slice(), [Effect::SavePreview(on)] if *on == m.show_preview));
     }
 
     #[test]
@@ -1719,6 +2108,36 @@ mod tests {
 
         assert!(escape(&mut m).is_empty());
         assert!(m.purge.is_none());
+    }
+
+    #[test]
+    fn empty_trash_asks_confirmation_before_effect() {
+        let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
+        let mut m = empty_model();
+        m.tab_mut().path = std::path::PathBuf::from(crate::fs::places::TRASH_VIRTUAL);
+        assert!(reduce(&mut m, Intent::EmptyTrash).is_empty());
+        assert_eq!(m.purge, Some(Vec::new()));
+        // 取消不产生删除效果。
+        assert!(answer_purge(&mut m, false).is_empty());
+        assert!(m.purge.is_none());
+        // 确认后发 EmptyTrash。
+        reduce(&mut m, Intent::EmptyTrash);
+        assert!(matches!(answer_purge(&mut m, true).as_slice(), [Effect::EmptyTrash]));
+    }
+
+    #[test]
+    fn sort_by_toggles_same_key_and_resets_direction() {
+        let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
+        let mut m = empty_model();
+        reduce(&mut m, Intent::SortBy(SortKey::Size));
+        assert_eq!(m.tab().sort.key, SortKey::Size);
+        assert!(m.tab().sort.asc);
+        reduce(&mut m, Intent::SortBy(SortKey::Size));
+        assert_eq!(m.tab().sort.key, SortKey::Size);
+        assert!(!m.tab().sort.asc);
+        reduce(&mut m, Intent::SortBy(SortKey::Name));
+        assert_eq!(m.tab().sort.key, SortKey::Name);
+        assert!(m.tab().sort.asc);
     }
 
     #[test]
@@ -1871,6 +2290,117 @@ mod tests {
         m.progress = None;
         m.tab_mut().path = PathBuf::from(places::TRASH_VIRTUAL);
         assert!(paste(&mut m).is_empty());
+    }
+
+    #[test]
+    fn copy_archive_selection_stages_entries_and_fills_clipboard() {
+        let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
+        let mut m = empty_model();
+        let fx = reduce(
+            &mut m,
+            Intent::CopyArchiveSelection {
+                archive: PathBuf::from("/tmp/a.zip"),
+                entries: vec![("usr/bin/app".to_string(), false)],
+            },
+        );
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::StageArchiveItems { .. })),
+            "应派发解包效果：{fx:?}"
+        );
+        assert!(m.clip.is_none(), "解包完成前不占用剪贴板");
+
+        // 回执：暂存路径进剪贴板，且只能是复制——压缩包是只读的，不能剪切。
+        let mut m = empty_model();
+        let fx = reduce(
+            &mut m,
+            Intent::ArchiveStaged {
+                items: vec![PathBuf::from("/staging/usr/bin/app")],
+                error: None,
+            },
+        );
+        assert!(matches!(m.clip, Some((ClipKind::Copy, _))));
+        assert!(fx.iter().any(|e| matches!(e, Effect::WriteClipboard(_))));
+
+        // 失败回执：只提示错误，剪贴板不动。
+        let mut m = empty_model();
+        let fx = reduce(
+            &mut m,
+            Intent::ArchiveStaged {
+                items: Vec::new(),
+                error: Some("暂不支持从该压缩包复制文件".into()),
+            },
+        );
+        assert!(m.clip.is_none());
+        assert!(!fx.is_empty(), "失败要给出提示");
+    }
+
+    #[test]
+    fn copy_archive_to_directory_picks_target_then_transfers() {
+        let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
+        let mut m = empty_model();
+        let dest = PathBuf::from("/tmp/dest");
+        // 起点：先弹目录选择框。
+        let fx = reduce(
+            &mut m,
+            Intent::CopyArchiveSelectionTo {
+                archive: PathBuf::from("/tmp/a.zip"),
+                entries: vec![("usr/bin/app".to_string(), false)],
+            },
+        );
+        assert!(
+            fx.iter().any(|e| matches!(e, Effect::PickDirectory { .. })),
+            "应先选目标目录：{fx:?}"
+        );
+        assert!(m.pending_archive_copy.is_some());
+
+        // 选定目录：开始解包。
+        let fx = reduce(
+            &mut m,
+            Intent::DirectoryPicked {
+                dir: Some(dest.clone()),
+            },
+        );
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, Effect::StageArchiveItems { .. })),
+            "选定目录后应解包：{fx:?}"
+        );
+        assert_eq!(
+            m.pending_archive_copy.as_ref().and_then(|p| p.target.clone()),
+            Some(dest.clone())
+        );
+
+        // 解包完成：直接复制到目标目录，走普通复制的冲突检查链路。
+        let fx = reduce(
+            &mut m,
+            Intent::ArchiveStaged {
+                items: vec![PathBuf::from("/staging/usr/bin/app")],
+                error: None,
+            },
+        );
+        assert!(
+            matches!(fx.as_slice(), [Effect::CheckConflicts(op)]
+                if op.kind == ClipKind::Copy && op.dest == dest),
+            "应直接复制到选定目录：{fx:?}"
+        );
+        assert!(m.pending_archive_copy.is_none(), "回执后要清掉待办");
+    }
+
+    #[test]
+    fn cancelling_directory_pick_aborts_archive_copy() {
+        let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
+        let mut m = empty_model();
+        reduce(
+            &mut m,
+            Intent::CopyArchiveSelectionTo {
+                archive: PathBuf::from("/tmp/a.zip"),
+                entries: vec![("usr/bin/app".to_string(), false)],
+            },
+        );
+        let fx = reduce(&mut m, Intent::DirectoryPicked { dir: None });
+        assert!(fx.is_empty(), "取消选择不该有后续动作");
+        assert!(m.pending_archive_copy.is_none(), "取消后要清掉待办");
     }
 
     #[test]
@@ -2207,5 +2737,53 @@ mod tests {
 
         reduce(&mut m, Intent::ToggleTree(home.clone()));
         assert!(!m.tab().tree_expanded.contains(&home));
+    }
+
+    #[test]
+    fn compute_hash_opens_dialog_and_collects_results() {
+        let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("filemgr-hash-reducer-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"abc").unwrap();
+
+        let mut m = empty_model();
+        let fx = reduce(
+            &mut m,
+            Intent::ComputeHash {
+                paths: vec![file.clone()],
+                kind: HashKind::Md5,
+            },
+        );
+        assert!(fx.iter().any(|e| matches!(e, Effect::HashFile { .. })));
+        let dialog = m.hashes.clone().expect("应打开结果对话框");
+        assert_eq!(dialog.kind, HashKind::Md5);
+        assert_eq!(dialog.total, 1);
+        assert!(dialog.rows.is_empty());
+
+        reduce(
+            &mut m,
+            Intent::HashResult {
+                path: file,
+                kind: HashKind::Md5,
+                value: Ok("900150983cd24fb0d6963f7d28e17f72".into()),
+            },
+        );
+        assert_eq!(m.hashes.as_ref().unwrap().rows.len(), 1);
+
+        // 别的算法的迟到回执不属于这一批，必须丢弃。
+        reduce(
+            &mut m,
+            Intent::HashResult {
+                path: PathBuf::from("/tmp/late"),
+                kind: HashKind::Sha256,
+                value: Ok("deadbeef".into()),
+            },
+        );
+        assert_eq!(m.hashes.as_ref().unwrap().rows.len(), 1);
+
+        reduce(&mut m, Intent::CloseHash);
+        assert!(m.hashes.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

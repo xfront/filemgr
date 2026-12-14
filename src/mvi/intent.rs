@@ -11,7 +11,9 @@
 use std::path::PathBuf;
 
 use crate::fs::entry::{Category, FsEntry, SortKey};
+use crate::fs::hash::HashKind;
 use crate::fs::open_with::OpenWithApp;
+use crate::ui::menu::MItem;
 use crate::fs::ops::{ConflictPolicy, OpMsg, TransferRecord};
 use crate::fs::scan::ScanMsg;
 use crate::state::{ClipKind, ViewMode};
@@ -62,6 +64,8 @@ pub enum Intent {
     Reveal(Option<PathBuf>),
     /// 把路径文本写进系统剪贴板（不带 = 当前目录）。
     CopyPath(Option<PathBuf>),
+    /// 把任意文本写进系统剪贴板（校验和结果等）。
+    CopyText(String),
     Back,
     Forward,
     Up,
@@ -112,7 +116,11 @@ pub enum Intent {
     },
     /// 只选中这一项（右键菜单前的常规预处理）。
     SelectPath(PathBuf),
+    /// 只移动焦点、不动选中集：右键已选中的项时保持多选。
+    FocusPath(PathBuf),
     ClearSelection,
+    /// 滚轮滚动：关闭键盘焦点跟随，让列表保持用户滚到的位置。
+    WheelScrolled,
     SelectAll,
     InvertSelection,
     /// 橡皮筋框选。
@@ -152,6 +160,25 @@ pub enum Intent {
         cut: bool,
     },
     Paste,
+    /// 预览面板：复制压缩包内选中的条目。先解包到暂存目录，再把暂存路径放进剪贴板。
+    CopyArchiveSelection {
+        archive: PathBuf,
+        entries: Vec<crate::fs::archive::ExtractEntry>,
+    },
+    /// 预览面板：把压缩包内选中的条目复制到指定目录（先弹目录选择框）。
+    CopyArchiveSelectionTo {
+        archive: PathBuf,
+        entries: Vec<crate::fs::archive::ExtractEntry>,
+    },
+    /// 目录选择框的回执：`None` 表示用户取消。
+    DirectoryPicked {
+        dir: Option<PathBuf>,
+    },
+    /// 压缩包解包回执：成功带暂存路径，失败带词典 key。
+    ArchiveStaged {
+        items: Vec<PathBuf>,
+        error: Option<String>,
+    },
     /// 视图内拖放：把 `items` 移动到 / 复制到 `dest`，不碰应用内剪贴板。
     DropItems {
         kind: ClipKind,
@@ -179,8 +206,21 @@ pub enum Intent {
     QuickLook,
     /// 递归算目录大小；空列表表示「当前选中的那些」。
     ComputeSize(Vec<PathBuf>),
+    /// 右键「校验和」：后台计算选中文件的 MD5 / SHA-256。
+    ComputeHash {
+        paths: Vec<PathBuf>,
+        kind: HashKind,
+    },
+    /// 关闭校验和结果对话框。
+    CloseHash,
     Undo,
     Redo,
+    /// 打开右键菜单；菜单项由 UI 构造后放进模型。
+    OpenMenu {
+        pos: (f32, f32),
+        sections: Vec<Vec<MItem>>,
+    },
+    CloseMenu,
     /// Esc 逐层退出浮层 / 编辑态 / 搜索词。
     Escape,
     DismissToast,
@@ -214,6 +254,11 @@ pub enum Intent {
     DirSize {
         path: PathBuf,
         size: u64,
+    },
+    HashResult {
+        path: PathBuf,
+        kind: HashKind,
+        value: Result<String, String>,
     },
     SearchHits {
         token: u64,
@@ -313,6 +358,7 @@ impl From<ScanMsg> for Intent {
                 error,
             },
             ScanMsg::DirSize { path, size } => Intent::DirSize { path, size },
+            ScanMsg::Hash { path, kind, value } => Intent::HashResult { path, kind, value },
             ScanMsg::Search {
                 token,
                 hits,

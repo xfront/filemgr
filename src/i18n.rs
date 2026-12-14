@@ -7,11 +7,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use rustmp::runtime::prelude::{MutableState, mutableStateOf};
+
 use crate::state::MainLazy;
 
 static LANG: MainLazy<RefCell<String>> = MainLazy::new(|| RefCell::new(String::new()));
 static DICT: MainLazy<RefCell<HashMap<String, String>>> = MainLazy::new(|| RefCell::new(HashMap::new()));
-static REV: MainLazy<RefCell<Option<compose::runtime::MutableState<String>>>> =
+static REV: MainLazy<RefCell<Option<MutableState<String>>>> =
     MainLazy::new(|| RefCell::new(None));
 
 /// 内置英文表：键就是界面里的中文原文。
@@ -24,6 +26,8 @@ const EN_US: &[(&str, &str)] = &[
     ("新建", "New"),
     ("剪切", "Cut"),
     ("复制", "Copy"),
+    ("复制到…", "Copy to…"),
+    ("选择目标目录", "Choose destination folder"),
     ("正在复制", "Copying"),
     ("正在移动", "Moving"),
     ("暂停", "Pause"),
@@ -63,6 +67,9 @@ const EN_US: &[(&str, &str)] = &[
     ("打开方式", "Open with"),
     ("选择其他应用…", "Choose another app…"),
     ("搜索应用", "Search apps"),
+    ("地址", "Address"),
+    ("输入路径", "Enter a path"),
+    ("前往", "Go"),
     ("未找到应用", "No apps found"),
     ("系统默认程序", "System default app"),
     ("选择用于", "Choose an app for"),
@@ -84,6 +91,10 @@ const EN_US: &[(&str, &str)] = &[
     ("属性", "Properties"),
     ("快速预览", "Quick preview"),
     ("计算大小", "Calculate size"),
+    ("校验和", "Checksum"),
+    ("计算失败", "Failed to calculate"),
+    ("复制全部", "Copy all"),
+    ("关闭", "Close"),
     ("打开文件位置", "Open file location"),
     ("新建文件夹", "New folder"),
     ("新建文本文档", "New Text Document"),
@@ -116,6 +127,8 @@ const EN_US: &[(&str, &str)] = &[
     ("全部", "All"),
     ("文档", "Documents"),
     ("图片", "Pictures"),
+    ("音乐", "Music"),
+    ("隐藏的项目", "Hidden items"),
     ("音频", "Music"),
     ("视频", "Videos"),
     ("压缩包", "Archives"),
@@ -171,15 +184,34 @@ const EN_US: &[(&str, &str)] = &[
     ("正在计算…", "Calculating…"),
     ("压缩包内容", "Archive contents"),
     ("正在解析压缩包…", "Reading archive…"),
-    ("压缩包超过 100MB，未预览内容", "Archive over 100 MB; preview skipped"),
+    ("压缩包超过 512MB，未预览内容", "Archive over 512 MB; preview skipped"),
     ("暂不支持该压缩包预览", "Archive preview is not supported"),
+    ("暂不支持从该压缩包复制文件", "Copying files out of this archive is not supported"),
+    ("未在压缩包中找到选中的条目", "Selected entries were not found in the archive"),
+    ("没有可复制的条目", "Nothing to copy"),
     ("仅显示前 20000 项", "Showing first 20000 entries"),
     ("仅显示前 200 项", "Showing first 200 entries"),
     ("未找到可用的 7z 工具", "No usable 7z tool found"),
+    ("不是有效的 ar 归档", "Not a valid ar archive"),
+    ("ar 头损坏", "Corrupt ar header"),
+    ("ar 成员长度无效", "Invalid ar member size"),
+    ("ar 归档中未找到 data.tar", "No data.tar found in ar archive"),
+    ("ar 成员过大", "ar member too large"),
+    ("ar 归档格式错误", "Invalid ar archive format"),
     ("正在生成预览…", "Generating preview…"),
+    ("名称不能为空", "Name cannot be empty"),
+    ("名称不能首尾带空格", "Name cannot start or end with spaces"),
+    ("名称包含非法字符", "Name contains invalid characters"),
+    ("名称不能包含路径", "Name cannot contain a path"),
+    ("已存在同名项目", "An item with this name already exists"),
+    ("（文件较大，仅显示前 4 MB）", "(File is large; showing the first 4 MB only)"),
     ("剩余", "Remaining"),
     ("包含", "Contains"),
     ("个文件", "files"),
+    ("项目数", "Items"),
+    ("此操作不可撤销。", "This action cannot be undone."),
+    ("确定要清空回收站吗？", "Empty the Recycle Bin?"),
+    ("清空", "Empty"),
 ];
 
 fn lang_dir() -> PathBuf {
@@ -188,19 +220,25 @@ fn lang_dir() -> PathBuf {
 
 pub fn current_lang() -> String {
     LANG.with(|l| {
-        if l.borrow().is_empty() {
+        // 同 `t()`：全局 RefCell 并发访问用 try_borrow，抢不到就退回默认语言。
+        let empty = l.try_borrow().map(|v| v.is_empty()).unwrap_or(false);
+        if empty {
             let saved = crate::state::config_get("lang").unwrap_or_else(|| "zh_CN".into());
-            *l.borrow_mut() = saved;
+            if let Ok(mut l) = l.try_borrow_mut() {
+                *l = saved;
+            }
         }
-        l.borrow().clone()
+        l.try_borrow()
+            .map(|v| v.clone())
+            .unwrap_or_else(|_| "zh_CN".to_string())
     })
 }
 
 /// 语言状态：在 `App::content()` 里读一次，切换语言即可整树重组。
-pub fn lang_state() -> compose::runtime::MutableState<String> {
+pub fn lang_state() -> MutableState<String> {
     REV.with(|r| {
         if r.borrow().is_none() {
-            *r.borrow_mut() = Some(compose::runtime::mutable_state_of(current_lang()));
+            *r.borrow_mut() = Some(mutableStateOf(current_lang()));
         }
         r.borrow().clone().unwrap()
     })
@@ -270,12 +308,28 @@ pub fn ensure_files() {
 }
 
 /// 取译文；未命中时返回原文。
+///
+/// 词典是全局 `RefCell`：并行测试里多个线程可能同时要它。这里读写都用
+/// `try_borrow`，抢不到就退到内置表，不 panic（词典只在首次访问时加载）。
 pub fn t(key: &str) -> String {
     DICT.with(|d| {
-        let mut d = d.borrow_mut();
-        if d.is_empty() {
-            *d = load_dict(&current_lang());
+        let empty = d.try_borrow().map(|v| v.is_empty()).unwrap_or(false);
+        if empty {
+            let loaded = load_dict(&current_lang());
+            if let Ok(mut d) = d.try_borrow_mut() {
+                *d = loaded;
+            }
         }
-        d.get(key).cloned().unwrap_or_else(|| key.to_string())
+        match d.try_borrow() {
+            Ok(d) => d.get(key).cloned().unwrap_or_else(|| key.to_string()),
+            Err(_) => builtin_translation(key)
+                .unwrap_or(key)
+                .to_string(),
+        }
     })
+}
+
+/// 内置英文表里的译文：词典正被别的线程加载时的兜底。
+fn builtin_translation(key: &str) -> Option<&'static str> {
+    EN_US.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }

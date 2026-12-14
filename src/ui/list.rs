@@ -1,1623 +1,899 @@
-//! 文件列表：详细信息 / 图标网格 / 列表三种虚拟化视图。
-//!
-//! 一行一个 Canvas 节点：图标、类型徽标、四列文本都在一次绘制里完成，
-//! 组合成本与可见行数成正比（十万条目录也只组合屏幕内的几十行）。
+//! 文件列表：rustmp 版用 DrawCmd 直接画表头和行，命中矩形走 registerHit。
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Instant;
 
-use compose::async_rt::{sleep, spawn};
-use compose::layout::{
-    Alignment, Arrangement, Column, CrossAxisAlignment, DrawBuilder, Modifier, NodeRef, Policy,
-    add_node, invalidate_draw_node, last_click_local, node_abs_rect, scroll_by, scroll_metrics,
-    with_content_scope,
-};
-use compose::material::{glass_spec, liquid_glass_enabled, theme_colors};
-use compose::prelude::Color;
-use compose::raw_input::RawEvent;
-use compose::runtime::{add_frame_driver, mutable_state_of, remember};
-use compose::material::widgets::{
-    BareTextField, BareTextFieldMultiline, GlassOrBg, Image, ImageSource, LazyColumn, LazyGrid,
-    set_field_accent_selection, set_on_submit,
+use rustmp::runtime::runtime::interaction::InteractionKey;
+use rustmp::material3::prelude::{
+    InputField, InputFieldState, currentColorScheme, mutableStateOf, remember,
 };
 
-use super::{ctl, icons, input, menu, shell, theme};
-use crate::fs::entry::{Category, FsEntry, Glyph, SortKey};
+use crate::fs::entry::SortKey;
 use crate::fs::format;
-use crate::fs::open_with;
-use crate::i18n::t;
 use crate::mvi::{Intent, dispatch};
-use crate::state::{self, ClipKind, MainLazy, ViewMode};
+use crate::state::{self, MainLazy};
 
-/// 点击判定：上一次点击的行、时刻，以及那次点击**之前**该行是否已选中。
-static LAST_CLICK: MainLazy<Cell<Option<(usize, Instant, bool)>>> = MainLazy::new(|| Cell::new(None));
-/// 待执行改名的令牌：新点击会让旧任务失效，用于在双击窗口内区分打开与改名。
-static RENAME_TOKEN: MainLazy<Cell<u64>> = MainLazy::new(|| Cell::new(0));
-/// 橡皮筋起点（窗口逻辑坐标），按下即记，超过阈值才真的开始框选。
-static ANCHOR: MainLazy<Cell<Option<(f32, f32)>>> = MainLazy::new(|| Cell::new(None));
-/// 进行中的橡皮筋矩形；非空时行区会画出蓝色半透明框。
-static BAND: MainLazy<Cell<Option<(f32, f32, f32, f32)>>> = MainLazy::new(|| Cell::new(None));
-/// 刚结束一次框选：紧随其后的点击回调要跳过，否则选区会被压回单个条目。
-static SUPPRESS: MainLazy<Cell<bool>> = MainLazy::new(|| Cell::new(false));
-/// 上一次已「滚进视口」的焦点行；只有焦点真的变了才自动滚动，
-/// 否则每帧都强行把焦点行拉回视口会和鼠标滚轮抢滚动，列表卡在选中行。
-static LAST_FOCUS: MainLazy<Cell<Option<usize>>> = MainLazy::new(|| Cell::new(None));
+use super::{widgets, focus, icons, menu};
 
-/// 当前视图实际的滚动容器：视图切换后由 `body()` 每次重组时写入。
-///
-/// 不用框架的 `current_list()`：它从全部节点里挑最后一个注册句柄，视图切换时旧视图的帧驱动
-/// 可能仍在注册，列数会沿用旧值（详情 1 → 网格 8），于是所有格子都被算成第一列。
-static CURRENT_LIST: MainLazy<RefCell<Option<ListHandle>>> = MainLazy::new(|| RefCell::new(None));
+pub const ROW_H: f32 = 28.0;
+pub const HEADER_H: f32 = 32.0;
 
-/// 列表命中句柄：只依赖本模块刚创建的滚动节点与当前视图的行高/列数。
-#[derive(Clone)]
-struct ListHandle {
-    node: NodeRef,
-    extent: f32,
-    columns: usize,
+/// 网格单元格每边留白：`24px` 的格间空白用于起手拖框选，避免按下即落在文件命中区。
+const GRID_GAP_MARGIN: f32 = 12.0;
+
+/// 大/中图标单元格尺寸统一来源；绘制、命中、框选、滚动条都用它，避免各自硬编码。
+fn grid_cell_size(medium: bool) -> (f32, f32) {
+    if medium { (110.0, 136.0) } else { (130.0, 156.0) }
 }
 
-impl ListHandle {
-    fn rect(&self) -> (f32, f32, f32, f32) {
-        node_abs_rect(self.node.clone())
-    }
-
-    fn metrics(&self) -> Option<(f32, f32, f32)> {
-        scroll_metrics(self.node.clone())
-    }
-
-    fn invalidate(&self) {
-        invalidate_draw_node(self.node.clone());
-    }
-
-    /// 与矩形相交的可见条目索引（行主序，网格按当前列数换算）。
-    fn items_in_rect(&self, rect: (f32, f32, f32, f32), count: usize) -> Vec<usize> {
-        let Some((off, _, _)) = self.metrics() else {
-            return Vec::new();
-        };
-        let (ax, ay, aw, lh) = self.rect();
-        rect_items(rect, count, (ax, ay, aw, lh), off, self.extent, self.columns)
-    }
-
-    fn scroll_index_into_view(&self, index: usize) -> bool {
-        let Some((off, content, view)) = self.metrics() else {
-            return false;
-        };
-        if view <= 0.0 || content <= 0.0 {
-            return false;
-        }
-        let cols = self.columns.max(1);
-        let top = (index / cols) as f32 * self.extent;
-        let h = self.extent;
-        if top < off {
-            scroll_by(self.node.clone(), top - off - h * 0.5);
-            true
-        } else if top + h > off + view {
-            scroll_by(self.node.clone(), top + h - off - view + h * 0.5);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-fn current_list() -> Option<ListHandle> {
-    CURRENT_LIST.with(|h| h.borrow().clone())
-}
-
-/// 最近一次有效的列表宽度。重组瞬间节点矩形可能还没刷新，这时必须沿用上一帧的值：
-/// `grid_cols` 的视口估算按 splitter 的初始比例算，用户拖过分隔条后与实际宽度不符，
-/// 于是同一块区域会在「实际宽度算出的列数」和「估算列数」之间来回跳。
-static LAST_PANE_WIDTH: MainLazy<Cell<f32>> = MainLazy::new(|| Cell::new(0.0));
-
-/// 当前列表区域的实际宽度。splitter 拖动后由上一帧布局给出。
-/// 首帧尚未布局时宽度为 0，或视图切换瞬间句柄还是旧的窄节点，都会让网格列数算成 1；
-/// 列表区不可能窄于视口的 30%，不满足就当作无值交给视口估算。
-pub fn pane_width() -> Option<f32> {
-    let (vw, _) = compose::layout::viewport_size();
-    let live = current_list()
-        .map(|h| h.rect().2)
-        .filter(|w| *w >= 100.0 && *w >= vw * 0.30);
-    if let Some(w) = live {
-        LAST_PANE_WIDTH.set(w);
-        return Some(w);
-    }
-    // 节点矩形暂不可用：用上一帧真实宽度，而不是按初始比例重估。
-    let cached = LAST_PANE_WIDTH.get();
-    (cached >= 100.0).then_some(cached)
-}
-
-/// 纯几何命中：把点所在矩形换成条目索引。列数必须来自当前视图，旧视图的列数会把
-/// 所有网格格子算成第一列。
-fn rect_items(
-    rect: (f32, f32, f32, f32),
-    count: usize,
-    bounds: (f32, f32, f32, f32),
-    off: f32,
-    extent: f32,
-    columns: usize,
-) -> Vec<usize> {
-    let (ax, ay, aw, lh) = bounds;
-    let cols = columns.max(1);
-    let cw = aw / cols as f32;
-    let ch = extent.max(1.0);
-    let rows = count.div_ceil(cols);
-    let hit = |x0: f32, y0: f32, x1: f32, y1: f32| {
-        rect.0 < x1 && x0 < rect.2 && rect.1 < y1 && y0 < rect.3
-    };
-    let first = (off / ch).floor().max(0.0) as usize;
-    let last = ((off + lh) / ch).ceil() as usize + 1;
-    let mut out = Vec::new();
-    for r in first..rows.min(last) {
-        for c in 0..cols {
-            let i = r * cols + c;
-            if i >= count {
-                break;
-            }
-            let x0 = ax + c as f32 * cw;
-            let y0 = ay + r as f32 * ch - off;
-            if hit(x0, y0, x0 + cw, y0 + ch) {
-                out.push(i);
-            }
-        }
-    }
-    out
-}
-
-/// 条目拖放会话：按下时固化路径与修饰键，移动超过阈值才真正成为拖拽。
-#[derive(Clone)]
-struct ItemDrag {
-    start: (f32, f32),
-    last: (f32, f32),
-    paths: Rc<Vec<PathBuf>>,
-    kind: ClipKind,
-    glyph: Glyph,
-    active: bool,
-}
-static ITEM_DRAG: MainLazy<RefCell<Option<ItemDrag>>> = MainLazy::new(|| RefCell::new(None));
-/// 当前高亮的放置目标文件夹；绘制时直接读，避免每次移动都重组整棵树。
-static DROP_TARGET: MainLazy<RefCell<Option<PathBuf>>> = MainLazy::new(|| RefCell::new(None));
-/// 提示框自己的节点：只失效它才能刷新绘制缓存，失效父节点不会带着兄弟节点重画。
-static DRAG_OVERLAY: MainLazy<RefCell<Option<NodeRef>>> = MainLazy::new(|| RefCell::new(None));
-
-const DOUBLE_CLICK_MS: u64 = 450;
-
-/// 取消尚未触发的改名：任何新点击都会先走这里。
-pub(crate) fn cancel_pending_rename() {
-    RENAME_TOKEN.set(RENAME_TOKEN.get().wrapping_add(1));
-}
-
-/// 延迟一个双击窗口再改名；期间若第二次点击到达会被 `cancel_pending_rename` 取消，
-/// 于是双击仍然是打开，慢速第二击才是改名。
-fn schedule_rename(row: usize) {
-    let Some(path) = state::row_entry(row).map(|e| e.path) else {
-        return;
-    };
-    let token = RENAME_TOKEN.get();
-    spawn(async move {
-        sleep(Duration::from_millis(DOUBLE_CLICK_MS)).await;
-        if RENAME_TOKEN.get() != token {
-            return;
-        }
-        if state::rename_row().is_some()
-            || !state::row_is_selected(row)
-            || state::row_entry(row).map(|e| e.path) != Some(path)
-            || menu::is_open()
-            || state::modal_open()
-        {
-            return;
-        }
-        dispatch(Intent::BeginRename(row));
-    });
-}
-
-fn cols() -> [(String, SortCol); 6] {
-    [
-        (t("名称"), SortCol::Name),
-        (t("修改日期"), SortCol::Date),
-        (t("类型"), SortCol::Type),
-        (t("权限"), SortCol::Permissions),
-        (t("所有者"), SortCol::Owner),
-        (t("大小"), SortCol::Size),
-    ]
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum SortCol {
-    Name,
-    Date,
-    Type,
-    Permissions,
-    Owner,
-    Size,
-}
-
-pub fn list_area() {
-    let colors = theme_colors();
-    // 绘制期运行时已被框架借用，不能再调 theme_colors()：颜色必须在组合期取好。
-    let band_fill = Color::rgba(colors.primary.r, colors.primary.g, colors.primary.b, 0.16);
-    let band_edge = colors.primary;
-    let hint_bg = colors.primary;
-    let hint_edge = colors.on_surface.with_alpha(0.5);
-    let hint_st = theme::body(colors.on_primary);
-    let mode = state::view_mode();
-    // 玻璃底与内容拆成兄弟节点：选中行重组时不会连带失效玻璃背景，避免闪一下。
-    let id = add_node(
-        Policy::Box(Alignment::TopStart),
-        Modifier::new().fill_max_size(),
-    );
-    with_content_scope(id.clone(), move || {
-        compose::layout::Box(
-            GlassOrBg(
-                Modifier::new().fill_max_size(),
-                glass_spec(),
-                colors.surface,
-                0.0,
-            ),
-            Alignment::TopStart,
-            || {},
-        );
-        Column(
-            Modifier::new().fill_max_size(),
-            Arrangement::Start,
-            CrossAxisAlignment::Stretch,
-            move || {
-                if mode == ViewMode::Details {
-                    header();
-                }
-                body(mode);
-            },
-        );
-        // 提示框必须最后添加：父节点的 draw 在子节点之前执行，画在父节点上会被行/格子盖住。
-        let hint_st = hint_st.clone();
-        let ghost_colors = colors.clone();
-        let overlay = add_node(Policy::Leaf, Modifier::new().fill_max_size().no_hit());
-        DRAG_OVERLAY.with(|o| *o.borrow_mut() = Some(overlay.clone()));
-        overlay.borrow_mut().draw = Some(Box::new(
-            move |b: &mut DrawBuilder, x, y, w, h| {
-                    let Some(hint) = drag_hint_text() else {
-                        return;
-                    };
-                    let tw = measure(&hint, &hint_st);
-                    let bw = tw + 20.0;
-                    let bh = 26.0;
-                    let ((px, py), glyph) = ITEM_DRAG
-                        .with(|d| {
-                            d.borrow()
-                                .as_ref()
-                                .map(|drag| (drag.last, drag.glyph))
-                        })
-                        .unwrap_or(((x + 12.0, y + 12.0), Glyph::Folder));
-                    // 拖动残影：按大图标视图的尺寸绘制，跟 Mint/Nemo 的拖影一样大。
-                    let ghost_s = 72.0;
-                    icons::draw(
-                        b,
-                        px - ghost_s * 0.5,
-                        py - ghost_s * 0.5,
-                        ghost_s,
-                        ghost_s,
-                        glyph,
-                        ghost_colors,
-                    );
-                    let mut bx = px + ghost_s * 0.5 + 8.0;
-                    let mut by = py + 12.0;
-                    if bx + bw > x + w - 6.0 {
-                        bx = px - ghost_s * 0.5 - bw - 8.0;
-                    }
-                    if by + bh > y + h - 6.0 {
-                        by = py - bh - 14.0;
-                    }
-                    bx = bx.max(x + 6.0);
-                    by = by.max(y + 6.0);
-                    b.fill_rrect(bx, by, bw, bh, 4.0, hint_bg);
-                    b.stroke_rrect(bx, by, bw, bh, 4.0, hint_edge, 1.0);
-                    b.draw_text(bx + 10.0, by + 5.0, &hint, &hint_st, tw);
-            },
-        ));
-    });
-    // 橡皮筋画在列表容器上：一个矩形，比每行各画一段的边框干净。
-    let band_host = id.clone();
-    {
-        let mut n = band_host.borrow_mut();
-        n.draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, w, h| {
-            if let Some((x0, y0, x1, y1)) = BAND.get() {
-                let (l, t) = (x0.max(x), y0.max(y));
-                let (r, bo) = (x1.min(x + w), y1.min(y + h));
-                if r > l && bo > t {
-                    b.fill_rect(l, t, r - l, bo - t, band_fill);
-                    b.stroke_rrect(l, t, r - l, bo - t, 0.0, band_edge, 1.0);
-                }
-            }
-        }));
-        n.on_click = Some(Box::new(move || {
-            // 空白处单击：改名中先取消改名；框选收尾的那一下由 SUPPRESS 挡掉。
-            if take_suppress() {
-                return;
-            }
-            if state::rename_row().is_some() {
-                dispatch(Intent::CancelRename);
-                return;
-            }
-            dispatch(Intent::ClearSelection);
-        }));
-        n.on_secondary_click = Some(Box::new(move || {
-            // 空白处右键作用于当前目录，先清掉旧选区/改名再弹菜单。
-            if state::rename_row().is_some() {
-                dispatch(Intent::CancelRename);
-            } else {
-                dispatch(Intent::ClearSelection);
-            }
-            menu::open_at_cursor(blank_menu());
-        }));
-    }
-}
-
-/// 列头：一整条 Canvas，点击按 x 命中列 → 排序（Win11 行为）。
-fn header() {
-    let colors = theme_colors();
-    let dark = colors.is_dark();
-    let accent = colors.primary;
-    let sort = state::sort_spec();
-    let id = add_node(
-        Policy::Leaf,
-        GlassOrBg(
-            Modifier::new()
-                .fill_max_width()
-                .height(theme::HEADER_H),
-            glass_spec(),
-            theme::strip(dark),
-            0.0,
-        ),
-    );
-    let marks = [
-        sort.key == SortKey::Name,
-        sort.key == SortKey::Modified,
-        sort.key == SortKey::Type,
-        sort.key == SortKey::Permissions,
-        sort.key == SortKey::Owner,
-        sort.key == SortKey::Size,
-    ];
-    let asc = sort.asc;
-    let fg = colors.on_surface_variant;
-    let head = theme::caption(fg);
-    {
-        let h = id.clone();
-        let mut n = h.borrow_mut();
-        n.on_click = Some(Box::new(move || {
-            let (lx, _) = last_click_local();
-            let (_ax, _ay, w, _) = node_abs_rect(id.clone());
-            dispatch(Intent::SortBy(match column_at(lx, w) {
-                SortCol::Name => SortKey::Name,
-                SortCol::Date => SortKey::Modified,
-                SortCol::Type => SortKey::Type,
-                SortCol::Permissions => SortKey::Permissions,
-                SortCol::Owner => SortKey::Owner,
-                SortCol::Size => SortKey::Size,
-            }));
-        }));
-        n.draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, w, h| {
-            let ty = y + (h - 14.0) * 0.5;
-            let right = x + w - theme::ROW_PAD_R - theme::VIEW_PAD_X;
-            let size_x = right - theme::COL_SIZE_W;
-            let owner_x = size_x - theme::COL_OWNER_W;
-            let perm_x = owner_x - theme::COL_PERM_W;
-            let type_x = perm_x - theme::COL_TYPE_W;
-            let date_x = type_x - theme::COL_DATE_W;
-            let xs = [
-                x + theme::VIEW_PAD_X + theme::NAME_X - 4.0,
-                date_x,
-                type_x + 6.0,
-                perm_x + 6.0,
-                owner_x + 6.0,
-                size_x + 6.0,
-            ];
-            let labels = cols();
-            for (i, (label, _)) in labels.iter().enumerate() {
-                b.draw_text(xs[i], ty, label, &head, 200.0);
-                if marks[i] {
-                    let cx = xs[i] + measure(label, &head) + 6.0;
-                    let cy = y + h * 0.5;
-                    if asc {
-                        b.line(cx, cy + 3.0, cx, cy - 3.0, accent, 1.4);
-                        b.line(cx - 2.6, cy - 0.6, cx, cy - 3.4, accent, 1.4);
-                        b.line(cx + 2.6, cy - 0.6, cx, cy - 3.4, accent, 1.4);
-                    } else {
-                        b.line(cx, cy - 3.0, cx, cy + 3.0, accent, 1.4);
-                        b.line(cx - 2.6, cy + 0.6, cx, cy + 3.4, accent, 1.4);
-                        b.line(cx + 2.6, cy + 0.6, cx, cy + 3.4, accent, 1.4);
-                    }
-                }
-            }
-        }));
-    }
-}
-
-fn column_at(lx: f32, w: f32) -> SortCol {
-    let right = w - theme::ROW_PAD_R - theme::VIEW_PAD_X;
-    let size_x = right - theme::COL_SIZE_W;
-    let owner_x = size_x - theme::COL_OWNER_W;
-    let perm_x = owner_x - theme::COL_PERM_W;
-    let type_x = perm_x - theme::COL_TYPE_W;
-    let date_x = type_x - theme::COL_DATE_W;
-    if lx < date_x {
-        SortCol::Name
-    } else if lx < type_x {
-        SortCol::Date
-    } else if lx < perm_x {
-        SortCol::Type
-    } else if lx < owner_x {
-        SortCol::Permissions
-    } else if lx < size_x {
-        SortCol::Owner
+/// 网格可用宽度：与框选命中共用同一套视口换算。
+fn grid_pane_width() -> f32 {
+    let (vw, _) = state::viewport();
+    let sw = super::shell::sidebar_width(vw);
+    let preview = if state::peek(|m| m.show_preview) {
+        super::shell::preview_width(vw)
     } else {
-        SortCol::Size
+        0.0
+    };
+    (vw - sw - preview).max(200.0)
+}
+
+fn grid_cols(medium: bool) -> usize {
+    let (cw, _) = grid_cell_size(medium);
+    ((grid_pane_width() / cw).floor() as usize).max(1)
+}
+
+/// 当前视图的列数：键盘导航与绘制共用，避免硬编码旧格子宽度导致方向键跳错项。
+pub fn grid_column_count() -> usize {
+    match state::view_mode() {
+        state::ViewMode::LargeIcons => grid_cols(false),
+        state::ViewMode::MediumIcons => grid_cols(true),
+        _ => 1,
     }
 }
 
-fn body(mode: ViewMode) {
-    // 框架的 Lazy 控件会把点中的索引写进 `selected`，并用 M3 的 secondary_container
-    // 铺底。我们有自己的选中模型（多选 + 主题色），所以行底一律铺不透明的 Surface 盖住。
-    let dummy = remember(|| mutable_state_of(usize::MAX));
-    let count = state::row_count();
-    let modifier = Modifier::new().fill_max_width().weight(1.0, true);
-    {
-        let handle = match mode {
-            ViewMode::Details | ViewMode::List => {
-                let node = LazyColumn(modifier, count, dummy, theme::ROW_H, move |k| {
-                    row(k, mode, theme::ROW_H)
-                });
-                ListHandle { node, extent: theme::ROW_H, columns: 1 }
-            }
-            ViewMode::LargeIcons | ViewMode::MediumIcons => {
-                let (cw, ch) = mode.cell();
-                let cols = grid_cols(cw).max(1);
-                let node = LazyGrid(modifier, count, cols, dummy, (cw, ch), move |k| {
-                    grid_cell(k, mode)
-                });
-                ListHandle { node, extent: ch, columns: cols }
-            }
-        };
-        CURRENT_LIST.with(|h| *h.borrow_mut() = Some(handle));
-    }
-    remember(|| add_frame_driver(keep_focus_visible));
-    if count == 0 {
-        empty_state();
-    }
+/// 网格视图 SCROLL 上限：最后一行贴底时的起始项（按整行对齐）。
+/// 滚轮、绘制与滚动条共用，避免三者上限漂移；滚到底时没有更多文件，滑块正好到底。
+fn grid_max_scroll(cols: usize, visible: usize, count: usize) -> usize {
+    let cols = cols.max(1);
+    let total_rows = count.div_ceil(cols);
+    let visible_rows = visible / cols;
+    total_rows.saturating_sub(visible_rows) * cols
 }
 
-/// 网格一行几列：优先用 splitter 分配后的列表实际宽度，首次组合再按初始比例估算。
-pub fn grid_cols(cell_w: f32) -> usize {
-    let avail = pane_width().unwrap_or_else(|| {
-        let (vw, _) = compose::layout::viewport_size();
-        let ratio = if state::preview_open() { 0.58 } else { 0.83 };
-        // 首帧视口可能还是 0；给一个保守下限，至少不会退化成 1 列。
-        (vw * ratio - 44.0).max(420.0)
+/// 网格滚动位置必须对齐到整行，否则顶行会残留上一行的一部分。
+fn grid_scroll_start(cols: usize, visible: usize, count: usize) -> usize {
+    let cols = cols.max(1);
+    let raw = SCROLL.with(|s| s.get()).min(grid_max_scroll(cols, visible, count));
+    raw / cols * cols
+}
+
+const GRID_LABEL_SIZE: f32 = 11.0;
+const GRID_LABEL_LINE_H: f32 = 14.0;
+const GRID_LABEL_GAP: f32 = 3.0;
+
+/// 图标区域尺寸与顶部留白。
+fn grid_icon_box(medium: bool) -> (f32, f32, f32) {
+    if medium { (56.0, 49.0, 24.0) } else { (80.0, 70.0, 28.0) }
+}
+
+/// 网格项的精确命中矩形（单元格局部坐标）：图标矩形 + 每一行文字的实际占宽。
+/// 只有这些矩形算「点中文件」，其余区域包括格子内空白都属于空白区。
+fn grid_item_hit_rects(cell_w: f32, name: &str, medium: bool) -> Vec<(f32, f32, f32, f32)> {
+    let (icon_w, icon_h, icon_top) = grid_icon_box(medium);
+    let mut rects = vec![((cell_w - icon_w) / 2.0, icon_top, icon_w, icon_h)];
+    let label_w = cell_w - 2.0 * GRID_GAP_MARGIN - 4.0;
+    let label_y = icon_top + icon_h + GRID_LABEL_GAP;
+    for (li, line) in wrap_label(name, label_w, GRID_LABEL_SIZE, 3).iter().enumerate() {
+        let tw = text_width(line, GRID_LABEL_SIZE);
+        // 文字命中左右各放 2px、上下各放 1px，避免字宽估算误差导致点不中。
+        rects.push((
+            (cell_w - tw - 4.0) / 2.0,
+            label_y + li as f32 * GRID_LABEL_LINE_H - 1.0,
+            tw + 4.0,
+            GRID_LABEL_LINE_H + 2.0,
+        ));
+    }
+    rects
+}
+
+static LAST_CLICK: MainLazy<RefCell<(usize, Instant)>> =
+    MainLazy::new(|| RefCell::new((usize::MAX, Instant::now())));
+
+/// 可见窗口的起始行号；滚轮和键盘都改它。
+static SCROLL: MainLazy<Cell<usize>> = MainLazy::new(|| Cell::new(0));
+
+/// 框选矩形（列表局部坐标）：`(x0, y0, x1, y1)`。
+static MARQUEE: MainLazy<RefCell<Option<(f32, f32, f32, f32)>>> =
+    MainLazy::new(|| RefCell::new(None));
+
+/// 拖动过程中命中的路径：视图侧预览，不进 Model，松开才由 `Intent::Marquee` 正式选中。
+static MARQUEE_PREVIEW: MainLazy<RefCell<HashSet<PathBuf>>> =
+    MainLazy::new(|| RefCell::new(HashSet::new()));
+
+pub fn begin_marquee(x: f32, y: f32) {
+    MARQUEE.with(|m| *m.borrow_mut() = Some((x, y, x, y)));
+    MARQUEE_PREVIEW.with(|p| p.borrow_mut().clear());
+}
+
+/// 本次左键按下是否落在空白区（可能只是单击，也可能拖成框选）。
+pub fn is_marquee_active() -> bool {
+    MARQUEE.with(|m| m.borrow().is_some())
+}
+
+pub fn move_marquee(x: f32, y: f32) {
+    let rect = MARQUEE.with(|m| {
+        let mut m = m.borrow_mut();
+        let Some(rect) = m.as_mut() else { return None };
+        rect.2 = x;
+        rect.3 = y;
+        Some(*rect)
     });
-    cols_from_width(avail, cell_w)
-}
-
-fn cols_from_width(avail: f32, cell_w: f32) -> usize {
-    if cell_w <= 0.0 {
-        return 1;
+    let Some((x0, y0, x1, y1)) = rect else { return };
+    if (x0 - x1).abs() + (y0 - y1).abs() < 6.0 {
+        MARQUEE_PREVIEW.with(|p| p.borrow_mut().clear());
+        return;
     }
-    ((avail / cell_w).floor() as usize).max(1)
-}
-
-/// 条目能否作为拖放源。虚拟项（此电脑的卷条目）与失效路径虽然可点击，却不参与拖放；
-/// 按下时也不能按「空白」设 ANCHOR，否则 Release 会写 SUPPRESS 把真正的打开点击吞掉。
-fn draggable_entry(entry: &FsEntry) -> bool {
-    !entry.virtual_item && entry.path.exists()
-}
-
-/// 文件列表的原始鼠标入口：先看是不是条目拖放，否则退回橡皮筋框选。
-///
-/// 引擎的点击模型不带修饰键也不区分「按下后拖动」，所以这两种手势都在 raw 层自己做。
-/// 返回 `true` 表示事件已被消费；Release 一律放行，让引擎收尾按压状态。
-pub fn marquee_mouse(ev: &RawEvent, win_w: f32) -> bool {
-    let Some(lazy) = current_list() else {
-        return false;
-    };
-    let (vw, _) = compose::layout::viewport_size();
-    let scale = if vw > 0.0 { win_w / vw } else { 1.0 };
-    match ev {
-        RawEvent::Press { x, y, button } => {
-            // 右键/模态下的 Press 不能吃掉上一次框选的 SUPPRESS，否则引擎补发的 click 会清掉选区。
-            if *button != 0 || blocked() {
-                return false;
-            }
-            SUPPRESS.set(false);
-            ANCHOR.set(None);
-            // 上一次拖拽若没收到 Release（鼠标被别的应用抢走），残留的高亮会挡住下一次点击。
-            if BAND.take().is_some() {
-                lazy.invalidate();
-            }
-            if ITEM_DRAG.with(|d| d.borrow_mut().take()).is_some() {
-                set_drop_target(None, &lazy);
-            }
-            let (lx, ly) = (*x / scale, *y / scale);
-            let (ax, ay, aw, ah) = lazy.rect();
-            // 右缘 14px 是 compose 内置滚动条，手势都不抢它的位置。
-            if lx < ax || lx > ax + aw - 14.0 || ly < ay || ly > ay + ah {
-                return false;
-            }
-            let Some(row) = row_at(&lazy, lx, ly) else {
-                ANCHOR.set(Some((lx, ly)));
-                return false;
-            };
-            let Some(entry) = state::row_entry(row) else {
-                ANCHOR.set(Some((lx, ly)));
-                return false;
-            };
-            // 网格格子按整格命中，视觉上的空白也落在某个条目上；
-            // 只有点在图标/文件名上才进入条目拖放，否则作为框选起点。
-            if !grid_content_hit(&lazy, lx, ly, row, &entry, state::rename_path().is_some()) {
-                ANCHOR.set(Some((lx, ly)));
-                return false;
-            }
-            let dragged_path = entry.path.clone();
-            let glyph = icons::glyph_for(&entry);
-            if !draggable_entry(&entry) {
-                return false;
-            }
-            let paths = if state::row_is_selected(row) {
-                state::selected_paths()
-            } else {
-                vec![dragged_path]
-            };
-            if paths.is_empty() {
-                ANCHOR.set(Some((lx, ly)));
-                return false;
-            }
-            let (ctrl, _, _) = input::mods();
-            ITEM_DRAG.with(|d| {
-                *d.borrow_mut() = Some(ItemDrag {
-                    start: (lx, ly),
-                    last: (lx, ly),
-                    paths: Rc::new(paths),
-                    kind: if ctrl { ClipKind::Copy } else { ClipKind::Cut },
-                    glyph,
-                    active: false,
-                });
-            });
-            false
-        }
-        RawEvent::Move { x, y } => {
-            let Some(mut drag) = ITEM_DRAG.with(|d| d.borrow().clone()) else {
-                let Some((ax, ay)) = ANCHOR.get() else {
-                    return false;
-                };
-                let (lx, ly) = (*x / scale, *y / scale);
-                if BAND.get().is_none() && (lx - ax).abs().max((ly - ay).abs()) < 4.0 {
-                    return false;
-                }
-                let rect = (ax.min(lx), ay.min(ly), ax.max(lx), ay.max(ly));
-                BAND.set(Some(rect));
-                dispatch(Intent::Marquee {
-                    paths: rows_in(rect),
-                    add: input::mods().0,
-                });
-                lazy.invalidate();
-                return true;
-            };
-            let (lx, ly) = (*x / scale, *y / scale);
-            drag.last = (lx, ly);
-            // Press 时的全局修饰键可能比 ModifiersChanged 慢一帧，拖动过程中持续重读，
-            // 避免刚按下 Ctrl 就拖时把「复制」误判成破坏性的「移动」。
-            let (ctrl, _, _) = input::mods();
-            drag.kind = if ctrl { ClipKind::Copy } else { ClipKind::Cut };
-            if !drag.active && (lx - drag.start.0).abs().max((ly - drag.start.1).abs()) < 8.0 {
-                ITEM_DRAG.with(|d| *d.borrow_mut() = Some(drag));
-                return false;
-            }
-            drag.active = true;
-            let target = drop_target_at(&lazy, lx, ly, drag.paths.as_slice());
-            ITEM_DRAG.with(|d| *d.borrow_mut() = Some(drag));
-            set_drop_target(target, &lazy);
-            true
-        }
-        RawEvent::Release { button, .. } => {
-            let drag = ITEM_DRAG.with(|d| d.borrow_mut().take());
-            set_drop_target(None, &lazy);
-            if let Some(drag) = drag {
-                if drag.active {
-                    SUPPRESS.set(true);
-                    // 松手前最后再确认一次 Ctrl：拖动途中按下也应作为复制。
-                    let (ctrl, _, _) = input::mods();
-                    let kind = if ctrl { ClipKind::Copy } else { drag.kind };
-                    // 松手坐标不可靠，落点用最后一次 Move 记录的位置。
-                    if let Some(dest) =
-                        drop_target_at(&lazy, drag.last.0, drag.last.1, drag.paths.as_slice())
-                    {
-                        dispatch(Intent::DropItems {
-                            kind,
-                            items: (*drag.paths).clone(),
-                            dest,
-                        });
-                    }
-                    lazy.invalidate();
-                }
-                return false;
-            }
-            // 空白按下但没拖动：在这里收口，别让引擎把 click 派给格子选中该项。
-            let blank_click = ANCHOR.get().is_some() && BAND.get().is_none();
-            ANCHOR.set(None);
-            if *button != 0 || BAND.get().is_none() {
-                if blank_click && *button == 0 {
-                    SUPPRESS.set(true);
-                    if state::rename_path().is_some() {
-                        dispatch(Intent::CancelRename);
-                    } else {
-                        dispatch(Intent::ClearSelection);
-                    }
-                    lazy.invalidate();
-                }
-                return false;
-            }
-            // 松手事件不带可靠坐标，选区以最后一次 Move 为准。
-            BAND.set(None);
-            SUPPRESS.set(true);
-            lazy.invalidate();
-            false
-        }
-        _ => false,
-    }
-}
-
-/// 点所在的行索引。零面积点不会被 `items_in_rect` 命中，给一个极小正矩形。
-fn row_at(lazy: &ListHandle, lx: f32, ly: f32) -> Option<usize> {
-    lazy.items_in_rect((lx, ly, lx + 0.5, ly + 0.5), state::row_count())
+    let hits = marquee_hits(x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1))
         .into_iter()
-        .next()
+        .collect();
+    MARQUEE_PREVIEW.with(|p| *p.borrow_mut() = hits);
+    // 视图侧预览不进 Model，只通知组合域重算，让框线/实时底色跟手。
+    state::bump();
 }
 
-/// 网格视图里点击是否落在条目的可见内容（图标或文件名）上。
-///
-/// `LazyGrid` 按整格宽/整格高命中，格子四周与图标之间的空白几何上仍属于该条目。
-/// 这些空白要留给橡皮筋框选，否则一按下就进入条目拖放，永远拉不出选区。
-fn grid_content_hit(
-    lazy: &ListHandle,
-    lx: f32,
-    ly: f32,
-    row: usize,
-    e: &FsEntry,
-    renaming: bool,
-) -> bool {
+pub fn cancel_marquee() {
+    MARQUEE.with(|m| *m.borrow_mut() = None);
+    MARQUEE_PREVIEW.with(|p| p.borrow_mut().clear());
+    state::bump();
+}
+
+/// 当前拖框预览命中的路径快照；绘制时与正式选中集合并，给实时底色。
+pub fn marquee_preview() -> HashSet<PathBuf> {
+    MARQUEE_PREVIEW.with(|p| p.borrow().clone())
+}
+
+#[derive(Clone)]
+struct DragState {
+    paths: Vec<PathBuf>,
+    start: (f32, f32),
+    current: (f32, f32),
+    active: bool,
+    dest: Option<PathBuf>,
+}
+
+static ITEM_DRAG: MainLazy<RefCell<Option<DragState>>> = MainLazy::new(|| RefCell::new(None));
+static SUPPRESS: MainLazy<Cell<bool>> = MainLazy::new(|| Cell::new(false));
+
+pub fn take_suppress() -> bool {
+    SUPPRESS.with(|s| s.replace(false))
+}
+
+pub fn begin_item_drag(paths: Vec<PathBuf>, x: f32, y: f32) {
+    ITEM_DRAG.with(|d| {
+        *d.borrow_mut() = Some(DragState {
+            paths,
+            start: (x, y),
+            current: (x, y),
+            active: false,
+            dest: None,
+        });
+    });
+}
+
+pub fn move_item_drag(x: f32, y: f32, dest: Option<PathBuf>) {
+    ITEM_DRAG.with(|d| {
+        if let Some(state) = d.borrow_mut().as_mut() {
+            state.current = (x, y);
+            if (x - state.start.0).abs() + (y - state.start.1).abs() > 8.0 {
+                state.active = true;
+            }
+            state.dest = dest;
+        }
+    });
+}
+
+pub fn end_item_drag() -> Option<(Vec<PathBuf>, PathBuf)> {
+    let state = ITEM_DRAG.with(|d| d.borrow_mut().take())?;
+    if !state.active {
+        return None;
+    }
+    let dest = state.dest?;
+    SUPPRESS.with(|s| s.set(true));
+    Some((state.paths, dest))
+}
+
+pub fn drag_hint() -> Option<(f32, f32, String)> {
+    ITEM_DRAG.with(|d| {
+        let state = d.borrow();
+        let state = state.as_ref()?;
+        if !state.active {
+            return None;
+        }
+        let mut label = format!("移动 {} 项", state.paths.len());
+        if let Some(dest) = &state.dest {
+            let name = dest.file_name().map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dest.to_string_lossy().into_owned());
+            label.push_str(&format!(" 到 “{name}”"));
+        }
+        Some((state.current.0, state.current.1, label))
+    })
+}
+
+pub fn drag_destination() -> Option<PathBuf> {
+    ITEM_DRAG.with(|d| d.borrow().as_ref().and_then(|s| s.dest.clone()))
+}
+
+/// 矩形命中的路径：拖动预览与松开收口共用，保证实时底色与最终选中一致。
+fn marquee_hits(left: f32, right: f32, top: f32, bottom: f32) -> Vec<PathBuf> {
+    let (vw, vh) = state::viewport();
+    let sw = super::shell::sidebar_width(vw);
+    let preview = if state::peek(|m| m.show_preview) { super::shell::preview_width(vw) } else { 0.0 };
+    let w = (vw - sw - preview).max(200.0);
+    let h = (vh - 40.0 - 46.0 - 40.0 - 26.0).max(0.0);
+    let count = state::row_count();
+    let mut paths = Vec::new();
+    match state::view_mode() {
+        state::ViewMode::LargeIcons | state::ViewMode::MediumIcons => {
+            let medium = state::view_mode() == state::ViewMode::MediumIcons;
+            let (cw, ch) = grid_cell_size(medium);
+            let cols = ((w / cw).floor() as usize).max(1);
+            let rows = ((h / ch).ceil() as usize).max(1);
+            let start = grid_scroll_start(cols, cols * rows, count);
+            for i in 0..(cols * rows).min(count.saturating_sub(start)) {
+                let Some(e) = state::row_entry(start + i) else { continue };
+                let cell_x = (i % cols) as f32 * cw;
+                let cell_y = (i / cols) as f32 * ch;
+                // 框选同样只认图标/文字：矩形经过格子空白不会选中该项。
+                let hit = grid_item_hit_rects(cw, e.display_name(), medium).into_iter().any(|(rx, ry, rw, rh)| {
+                    cell_x + rx < right && cell_x + rx + rw > left
+                        && cell_y + ry < bottom && cell_y + ry + rh > top
+                });
+                if hit {
+                    paths.push(e.path);
+                }
+            }
+        }
+        state::ViewMode::List => {
+            let rh = 24.0f32;
+            let visible = ((h / rh).floor() as usize).max(1);
+            let start = scroll_start(count, visible);
+            for i in 0..visible.min(count.saturating_sub(start)) {
+                let ry = i as f32 * rh;
+                if ry < bottom && ry + rh > top {
+                    if let Some(e) = state::row_entry(start + i) {
+                        paths.push(e.path);
+                    }
+                }
+            }
+        }
+        state::ViewMode::Details => {
+            let visible = ((h - HEADER_H) / ROW_H).floor().max(0.0) as usize;
+            let start = scroll_start(count, visible);
+            for i in 0..visible.min(count.saturating_sub(start)) {
+                let ry = HEADER_H + i as f32 * ROW_H;
+                if ry < bottom && ry + ROW_H > top {
+                    if let Some(e) = state::row_entry(start + i) {
+                        paths.push(e.path);
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// 框选收口：返回矩形命中的路径；没有形成有效拖动则为 None。
+pub fn end_marquee() -> Option<Vec<PathBuf>> {
+    let rect = MARQUEE.with(|m| m.borrow_mut().take())?;
+    let (x0, y0, x1, y1) = rect;
+    MARQUEE_PREVIEW.with(|p| p.borrow_mut().clear());
+    state::bump();
+    if (x0 - x1).abs() + (y0 - y1).abs() < 6.0 {
+        return None;
+    }
+    Some(marquee_hits(x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1)))
+}
+
+pub fn draw_drag_ghost(x: f32, y: f32) {
+    let Some((dx, dy, label)) = drag_hint() else { return };
+    let c = currentColorScheme();
+    let w = label.chars().count() as f32 * 7.0 + 20.0;
+    let rx = x + dx + 12.0;
+    let ry = y + dy + 12.0;
+    widgets::rrect(rx, ry, w, 26.0, 6.0, c.surfaceContainer);
+    widgets::text(&label, rx + 10.0, ry + 6.0, 12.0, c.onSurface);
+}
+
+pub fn draw_marquee(x: f32, y: f32) {
+    let Some((x0, y0, x1, y1)) = MARQUEE.with(|m| *m.borrow()) else { return };
+    if (x0 - x1).abs() + (y0 - y1).abs() < 6.0 {
+        return;
+    }
+    let c = currentColorScheme();
+    let rx = x + x0.min(x1);
+    let ry = y + y0.min(y1);
+    let rw = (x0 - x1).abs();
+    let rh = (y0 - y1).abs();
+    widgets::rect(rx, ry, rw, rh, [c.primary[0], c.primary[1], c.primary[2], 0.18]);
+    // 细边框用四条 1px 矩形，避免依赖描边 API。
+    widgets::rect(rx, ry, rw, 1.0, c.primary);
+    widgets::rect(rx, ry + rh - 1.0, rw, 1.0, c.primary);
+    widgets::rect(rx, ry, 1.0, rh, c.primary);
+    widgets::rect(rx + rw - 1.0, ry, 1.0, rh, c.primary);
+}
+
+pub fn scroll_by_rows(delta: i32) {
     let mode = state::view_mode();
-    if !matches!(mode, ViewMode::LargeIcons | ViewMode::MediumIcons) {
-        return true;
-    }
-    let Some((off, _, _)) = lazy.metrics() else {
-        return true;
+    let grid = matches!(mode, state::ViewMode::LargeIcons | state::ViewMode::MediumIcons);
+    let step = if grid {
+        // 大中视图一次滚一整行；SCROLL 以「项」为单位，所以步长是列数。
+        grid_cols(mode == state::ViewMode::MediumIcons) as i32
+    } else {
+        1
     };
-    let (ax, ay, aw, _) = lazy.rect();
-    let cols = grid_cols(mode.cell().0).max(1);
-    let cw = aw / cols as f32;
-    let ch = mode.cell().1;
-    let cell_x = ax + (row % cols) as f32 * cw;
-    let cell_y = ay + (row / cols) as f32 * ch - off;
-    let thumb = mode == ViewMode::LargeIcons && !e.is_dir
-        && icons::glyph_for(e) == Glyph::Picture;
-    if grid_content_hit_at(mode, cw, cell_x, cell_y, lx, ly, thumb) {
-        return true;
+    let changed = SCROLL.with(|s| {
+        let cur = s.get() as i32;
+        let next = (cur + delta * step).max(0) as usize;
+        let next = if grid { next / step.max(1) as usize * step.max(1) as usize } else { next };
+        let changed = next != s.get();
+        s.set(next);
+        changed
+    });
+    if changed {
+        state::bump();
     }
-    // 改名框比名字矩形更高；点它的下半部分仍是编辑，不能当成空白取消改名。
-    if renaming {
-        return grid_rename_box_hit(mode, cw, cell_x, cell_y, lx, ly);
+}
+
+pub fn scroll_by_pixels(dy: f32) {
+    // 鼠标滚轮每个 tick 固定一行：不同系统给的像素量差异很大，按像素换算会
+    // 出现一次滚两行；这里只看方向，步长由 scroll_by_rows 按视图处理。
+    if dy.abs() < 0.1 {
+        return;
     }
+    scroll_by_rows(if dy > 0.0 { 1 } else { -1 });
+}
+
+pub fn reset_scroll() {
+    SCROLL.with(|s| s.set(0));
+}
+
+/// 测试与诊断用：当前滚动起始位置。
+pub fn scroll_offset() -> usize {
+    SCROLL.with(|s| s.get())
+}
+
+fn scroll_start(count: usize, visible: usize) -> usize {
+    SCROLL.with(|s| s.get().min(count.saturating_sub(visible)))
+}
+
+fn list_key(_: &InteractionKey) -> bool {
     false
 }
 
-/// 改名框命中：与 `grid_rename_box` 共用同一组几何。
-fn grid_rename_box_hit(
-    mode: ViewMode,
-    cw: f32,
-    cell_x: f32,
-    cell_y: f32,
-    lx: f32,
-    ly: f32,
-) -> bool {
-    let (top, h) = grid_rename_box(mode);
-    (cell_x..=cell_x + cw).contains(&lx) && (cell_y + top..=cell_y + top + h).contains(&ly)
+fn claim_focus() {
+    focus::claim(focus::LIST, focus::FocusKind::Table, list_key);
 }
 
-/// 纯几何判定：点在单元格的图标矩形或文件名矩形内才算命中条目。
-fn grid_content_hit_at(
-    mode: ViewMode,
-    cw: f32,
-    cell_x: f32,
-    cell_y: f32,
-    lx: f32,
-    ly: f32,
-    thumb: bool,
-) -> bool {
-    let area = grid_icon_side(mode, thumb);
-    let icon_x = cell_x + (cw - area) * 0.5;
-    let icon_y = cell_y + grid_icon_top(mode);
-    let name_y = cell_y + grid_name_top(mode);
-    let pad = theme::VIEW_PAD_X;
-    let on_icon = (icon_x..=icon_x + area).contains(&lx)
-        && (icon_y..=icon_y + area).contains(&ly);
-    let on_name = (cell_x + pad..=cell_x + cw - pad).contains(&lx)
-        && (name_y - 2.0..=name_y + 22.0).contains(&ly);
-    on_icon || on_name
-}
-
-/// 松手落点是否是合法的目标文件夹：不能落回源项自身或源目录内部。
-fn drop_target_at(lazy: &ListHandle, lx: f32, ly: f32, sources: &[PathBuf]) -> Option<PathBuf> {
-    let (ax, ay, aw, ah) = lazy.rect();
-    let target = if lx < ax || lx > ax + aw - 14.0 || ly < ay || ly > ay + ah {
-        // 列表之外先看左侧导航树里的目录行。
-        shell::sidebar_drop_target_at(lx, ly)?
-    } else {
-        let i = row_at(lazy, lx, ly)?;
-        let e = state::row_entry(i)?;
-        if !e.is_dir || e.virtual_item || !e.path.is_dir() {
-            return None;
-        }
-        e.path.clone()
-    };
-    if sources.iter().any(|s| target == *s || target.starts_with(s)) {
-        return None;
-    }
-    Some(target)
-}
-
-fn invalidate_drag_overlay() {
-    if let Some(id) = DRAG_OVERLAY.with(|o| o.borrow().clone()) {
-        compose::layout::invalidate_draw_node(id);
-    }
-}
-
-fn set_drop_target(target: Option<PathBuf>, lazy: &ListHandle) {
-    let changed = DROP_TARGET.with(|t| {
-        let mut t = t.borrow_mut();
-        if *t != target {
-            *t = target;
-            true
-        } else {
-            false
-        }
-    });
-    if changed {
-        lazy.invalidate();
-        shell::invalidate_tree_rows();
-    }
-    invalidate_drag_overlay();
-}
-
-pub(crate) fn drop_target_is(path: &Path) -> bool {
-    DROP_TARGET.with(|t| t.borrow().as_deref() == Some(path))
-}
-
-/// 拖动中跟随光标的提示：`移动/复制 N 项 [到 目标文件夹]`。
-fn drag_hint_text() -> Option<String> {
-    let drag = ITEM_DRAG.with(|d| d.borrow().clone())?;
-    if !drag.active {
-        return None;
-    }
-    let count = drag.paths.len().to_string();
-    let target = DROP_TARGET.with(|t| t.borrow().clone());
-    let text = match (drag.kind, target) {
-        (ClipKind::Copy, Some(path)) => t("复制 %s 项到 “%s”")
-            .replacen("%s", &count, 1)
-            .replacen("%s", &path_label(&path), 1),
-        (ClipKind::Cut, Some(path)) => t("移动 %s 项到 “%s”")
-            .replacen("%s", &count, 1)
-            .replacen("%s", &path_label(&path), 1),
-        (ClipKind::Copy, None) => t("复制 %s 项").replacen("%s", &count, 1),
-        (ClipKind::Cut, None) => t("移动 %s 项").replacen("%s", &count, 1),
-    };
-    Some(text)
-}
-
-fn path_label(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
-}
-
-/// 模态/菜单/地址栏编辑让位；改名态例外，空白单击要能在 raw 层取消改名。
-fn blocked() -> bool {
-    state::modal_open() || menu::is_open() || state::address_edit()
-}
-
-/// 框选收尾的那一下点击只用来吞事件：否则引擎会把选区压回落点上的单个条目。
-fn take_suppress() -> bool {
-    SUPPRESS.replace(false)
-}
-
-/// 命中矩形的条目路径。索引命中由本模块的 `ListHandle` 按当前视图统一计算，
-/// 这里只把可见行索引映射回文件条目。
-fn rows_in(rect: (f32, f32, f32, f32)) -> Vec<PathBuf> {
-    let Some(lazy) = current_list() else {
-        return Vec::new();
-    };
-    lazy.items_in_rect(rect, state::row_count())
-        .into_iter()
-        .filter_map(|i| state::row_entry(i).map(|e| e.path.clone()))
-        .collect()
-}
-
-/// 详情行与网格格子共用的点击语义：选中 / 双击打开 / 延时改名。
-fn handle_file_click(row: usize, path: PathBuf, is_dir: bool) {
-    // 框选/空白单击的收尾点击先吞掉，改名态也不能抢在取消之前提交。
+fn row_click(row: usize) {
     if take_suppress() {
         return;
     }
-    let (ctrl, shift, _) = input::mods();
-    // 改名态下点任何项 = 提交并退出，不再叠加选中/打开/改名。
-    if let Some(path) = state::rename_path() {
-        let text = state::rename_text().read_clone();
-        dispatch(Intent::CommitRename { path, name: text });
-        let _ = LAST_CLICK.take();
-        cancel_pending_rename();
-        return;
-    }
-    cancel_pending_rename();
-    // 必须在 ClickRow 之前读：改名判定要的是点击前是否已选中。
-    let selected_before = state::row_is_selected(row);
-    dispatch(Intent::ClickRow {
-        row,
-        ctrl,
-        shift,
-    });
-    if ctrl || shift {
-        let _ = LAST_CLICK.take();
-        return;
-    }
-    match classify_click(row, selected_before) {
-        ClickAction::Select => {}
-        ClickAction::Rename => schedule_rename(row),
-        ClickAction::Open => {
-            if is_dir {
-                dispatch(Intent::Navigate(path));
-            } else {
-                dispatch(Intent::Open { path, is_dir });
-            }
-        }
-    }
-}
-
-fn row(k: usize, mode: ViewMode, extent: f32) {
-    let colors = theme_colors();
-    let dark = colors.is_dark();
-    let Some(e) = state::row_entry(k) else { return };
-    let sel = state::row_is_selected(k);
-    let foc = state::row_is_focused(k);
-    let renaming = state::rename_path().as_deref() == Some(e.path.as_path());
-    let hovered = remember(|| mutable_state_of(false));
-    let is_h = hovered.get();
-    let bg = if sel {
-        theme::selected(!renaming && !state::address_edit(), dark)
-    } else if is_h {
-        theme::hover(dark)
-    } else if liquid_glass_enabled() {
-        Color::TRANSPARENT
-    } else {
-        colors.surface
-    };
-    let box_id = add_node(
-        Policy::Box(Alignment::CenterStart),
-        if foc {
-            Modifier::new()
-                .fill_max_width()
-                .height(extent)
-                .background(bg, 4.0)
-                .border(1.0, theme::focus_ring(dark), 4.0)
-        } else {
-            Modifier::new()
-                .fill_max_width()
-                .height(extent)
-                .background(bg, 4.0)
-        },
-    );
-    let e2 = e.clone();
-    with_content_scope(box_id, move || {
-        let leaf = add_node(Policy::Leaf, Modifier::new().fill_max_size());
-        paint_row(leaf, &e2, k, mode, colors, hovered, renaming);
-        if renaming {
-            rename_field(mode, e2.path.clone());
-        }
-    });
-}
-
-/// 行绘制 + 交互（单击选中 / 双击打开 / 右键菜单）。
-fn paint_row(
-    leaf: NodeRef,
-    e: &FsEntry,
-    k: usize,
-    mode: ViewMode,
-    colors: compose::material::ColorScheme,
-    hovered: compose::runtime::MutableState<bool>,
-    renaming: bool,
-) {
-    let g = icons::glyph_for(e);
-    let name = e.name.clone();
-    let path = e.path.clone();
-    let is_dir = e.is_dir;
-    let type_text = e.type_name();
-    let date_text = format::format_mtime(e.mtime_ms);
-    let owner_text = e.owner.clone();
-    let perm_text = e.permissions.clone();
-    let size_text = if e.virtual_item {
-        String::new()
-    } else if e.is_dir && !e.size_known {
-        String::new()
-    } else {
-        format::human_size(e.size, e.is_dir)
-    };
-    let cut = state::is_cut(&path);
-    // 剪切板里的项半透明显示（和 explorer 一致），粘贴完成后恢复。
-    let alpha = if cut { 0.45 } else { 1.0 };
-    let fg = colors.on_surface.with_alpha(alpha);
-    let sub = colors.on_surface_variant.with_alpha(alpha);
-    let name_st = theme::body(fg);
-    let sub_st = theme::body(sub);
-    let link = e.is_link;
-    let id = leaf;
-    {
-        let h = id.clone();
-        let mut n = h.borrow_mut();
-        let click_path = path.clone();
-        n.on_click = Some(Box::new(move || {
-            handle_file_click(k, click_path.clone(), is_dir);
-        }));
-        let menu_path = path.clone();
-        n.on_secondary_click = Some(Box::new(move || {
-            let (ctrl, _, _) = input::mods();
-            cancel_pending_rename();
-            if !ctrl || !state::row_is_selected_path(&menu_path) {
-                dispatch(Intent::SelectPath(menu_path.clone()));
-            }
-            menu::open_at_cursor(file_menu(&menu_path));
-        }));
-        n.hover_handler = Some(Box::new(move |enter| hovered.set(enter)));
-        let drop_path = path.clone();
-        n.draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, w, h| {
-            if drop_target_is(&drop_path) && w > 4.0 && h > 4.0 {
-                b.fill_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 4.0, colors.primary_container);
-                b.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 4.0, colors.primary, 2.0);
-            }
-            let icon_s = 16.0f32;
-            let iy = y + (h - icon_s) * 0.5;
-            let icon_x = x + theme::VIEW_PAD_X;
-            icons::draw(b, icon_x, iy, icon_s, icon_s, g, colors);
-            if link {
-                icons::draw_link_badge(b, icon_x, iy, icon_s, icon_s, colors);
-            }
-            if cut {
-                // 图标没有透明度参数，用 Explorer 传统的虚线框表示「待移动」。
-                dashed_rect(b, x + 4.0, y + 3.0, w - 8.0, h - 6.0, sub);
-            }
-            let right = x + w - theme::ROW_PAD_R - theme::VIEW_PAD_X;
-            let text_x = x + theme::VIEW_PAD_X + theme::NAME_X;
-            let (name_x, name_avail, ty) = match mode {
-                ViewMode::Details => {
-                    let date_x = right
-                        - theme::COL_SIZE_W
-                        - theme::COL_OWNER_W
-                        - theme::COL_PERM_W
-                        - theme::COL_TYPE_W
-                        - theme::COL_DATE_W;
-                    (
-                        text_x,
-                        (date_x - 12.0 - text_x).max(20.0),
-                        y + (h - 15.0) * 0.5,
-                    )
-                }
-                ViewMode::List => (
-                    text_x,
-                    (right - text_x).max(20.0),
-                    y + (h - 15.0) * 0.5,
-                ),
-                _ => (
-                    text_x,
-                    (right - text_x).max(20.0),
-                    y + (h - 15.0) * 0.5,
-                ),
-            };
-            let shown = theme::ellipsize(&name, &name_st, name_avail);
-            // 改名时名字交给输入框的蓝底白字选区，行本身不再画白框。
-            if !renaming {
-                if link {
-                    b.stroke_rrect(
-                        name_x - 2.0,
-                        ty - 1.5,
-                        measure(&shown, &name_st) + 4.0,
-                        16.0,
-                        2.0,
-                        sub,
-                        1.0,
-                    );
-                }
-                b.draw_text(name_x, ty, &shown, &name_st, name_avail);
-            }
-            if mode == ViewMode::Details {
-                let size_x = right - theme::COL_SIZE_W;
-                let owner_x = size_x - theme::COL_OWNER_W;
-                let perm_x = owner_x - theme::COL_PERM_W;
-                let type_x = perm_x - theme::COL_TYPE_W;
-                let date_x = type_x - theme::COL_DATE_W;
-                b.draw_text(date_x, ty, &date_text, &sub_st, theme::COL_DATE_W - 8.0);
-                b.draw_text(
-                    type_x + 6.0,
-                    ty,
-                    &type_text,
-                    &sub_st,
-                    theme::COL_TYPE_W - 14.0,
-                );
-                b.draw_text(
-                    perm_x + 6.0,
-                    ty,
-                    &perm_text,
-                    &sub_st,
-                    theme::COL_PERM_W - 12.0,
-                );
-                b.draw_text(
-                    owner_x + 6.0,
-                    ty,
-                    &owner_text,
-                    &sub_st,
-                    theme::COL_OWNER_W - 12.0,
-                );
-                let sw = measure(&size_text, &sub_st);
-                b.draw_text(right - sw, ty, &size_text, &sub_st, sw + 2.0);
-            }
-        }));
-    }
-}
-
-/// 一次点击的语义：选中 / 打开（从未选中项起手的快双击）/ 改名（点已选中项）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClickAction {
-    Select,
-    Open,
-    Rename,
-}
-
-/// 判定点击意图。`selected_before` 是本次点击**之前**该项是否已选中，
-/// 必须在派发 `ClickRow` 之前读取，否则选中态已被改写。
-///
-/// - 同一项在双击窗口内的第二下：一律打开（无论第一下之前是否已选中）。
-/// - 已选中项且不在双击窗口内：改名（延时触发，见 `schedule_rename`）。
-/// - 未选中项：只选中。
-fn classify_click(k: usize, selected_before: bool) -> ClickAction {
+    claim_focus();
     let now = Instant::now();
-    let (same, quick) = match LAST_CLICK.get() {
-        Some((last_k, last_t, _)) => (
-            last_k == k,
-            now.duration_since(last_t) < Duration::from_millis(DOUBLE_CLICK_MS),
-        ),
-        None => (false, false),
-    };
-    LAST_CLICK.set(Some((k, now, selected_before)));
-    if same && quick {
-        ClickAction::Open
-    } else if selected_before {
-        ClickAction::Rename
-    } else {
-        ClickAction::Select
-    }
-}
-fn measure(text: &str, style: &compose::layout::TextStyle) -> f32 {
-    compose::layout::measure_text_with_measurer(text, style).0
-}
-
-/// 虚线矩形：剪切项的「待移动」标记（DrawBuilder 没有 dash 图元，只能逐段画）。
-fn dashed_rect(b: &mut DrawBuilder, x: f32, y: f32, w: f32, h: f32, c: Color) {
-    if w <= 2.0 || h <= 2.0 {
-        return;
-    }
-    let mut p = x;
-    while p < x + w {
-        let e = (p + 3.0).min(x + w);
-        b.line(p, y, e, y, c, 1.0);
-        b.line(p, y + h, e, y + h, c, 1.0);
-        p += 6.0;
-    }
-    let mut p = y;
-    while p < y + h {
-        let e = (p + 3.0).min(y + h);
-        b.line(x, p, x, e, c, 1.0);
-        b.line(x + w, p, x + w, e, c, 1.0);
-        p += 6.0;
-    }
-}
-
-/// 网格图标边长（缩略图比矢量图标再大一档）。
-fn grid_icon_side(mode: ViewMode, thumb: bool) -> f32 {
-    match mode {
-        ViewMode::LargeIcons if thumb => 76.0,
-        ViewMode::LargeIcons => 72.0,
-        ViewMode::MediumIcons => 48.0,
-        _ => 0.0,
-    }
-}
-
-/// 图标距单元格顶部的位置。把图标尽量上移来拉开与文件名的间距，
-/// 文件名位置保持在已验证可见的范围内，不能再往下推，否则会被单元格裁掉。
-fn grid_icon_top(mode: ViewMode) -> f32 {
-    match mode {
-        ViewMode::LargeIcons => 2.0,
-        ViewMode::MediumIcons => 0.0,
-        _ => 0.0,
-    }
-}
-
-/// 文件名（及行内编辑框）距单元格顶部的位置。
-/// 大/中图标视图单元格已增高，名称基线随图标一起下移，仍留足底部空间。
-fn grid_name_top(mode: ViewMode) -> f32 {
-    match mode {
-        ViewMode::LargeIcons => 84.0,
-        ViewMode::MediumIcons => 58.0,
-        _ => 0.0,
-    }
-}
-
-/// 网格的一个单元格；行的排布与虚拟滚动由 compose-rs 的 `LazyGrid` 负责。
-fn grid_cell(idx: usize, mode: ViewMode) {
-    // 先确认条目存在再建节点：否则最后一行凑不满宽度时会留下一个只有底色的空格。
-    let Some(e) = state::row_entry(idx) else {
-        return;
-    };
-    let colors = theme_colors();
-    let renaming = state::rename_path().as_deref() == Some(e.path.as_path());
-    let cell_bg = if state::row_is_selected(idx) {
-        theme::selected(!state::address_edit(), colors.is_dark())
-    } else if liquid_glass_enabled() {
-        // 网格格子的实色底会把下面 GlassOrBg 的毛玻璃整个盖住；
-        // 玻璃模式下让普通格子透明，只保留选中态高亮。
-        Color::TRANSPARENT
-    } else {
-        colors.surface
-    };
-    let node = add_node(
-        Policy::Box(Alignment::TopStart),
-        Modifier::new()
-            .fill_max_size()
-            .background(cell_bg, 4.0)
-            .padding_ltrb(4.0, 3.0, 4.0, 3.0),
-    );
-    let g = icons::glyph_for(&e);
-    let name = e.name.clone();
-    let path = e.path.clone();
-    let is_dir = e.is_dir;
-    let is_link = e.is_link;
-    let cut = state::is_cut(&path);
-    let fg = colors.on_surface.with_alpha(if cut { 0.45 } else { 1.0 });
-    let st = theme::caption(fg);
-    // 大图标视图下图片文件用真实缩略图（material 的 Image 控件后台解码 + GPU 纹理），
-    // 其余仍走矢量图标。缩略图区比矢量图标略大，名称基线随之调整。
-    let thumb = mode == ViewMode::LargeIcons && !is_dir && g == Glyph::Picture;
-    let area = grid_icon_side(mode, thumb);
-    let thumb_path = path.clone();
-    let i = idx;
-    {
-        let mut n = node.borrow_mut();
-        let click_path = path.clone();
-        n.on_click = Some(Box::new(move || {
-            handle_file_click(i, click_path.clone(), is_dir);
-        }));
-        let menu_path = path.clone();
-        n.on_secondary_click = Some(Box::new(move || {
-            let (ctrl, _, _) = input::mods();
-            cancel_pending_rename();
-            if !ctrl || !state::row_is_selected_path(&menu_path) {
-                dispatch(Intent::SelectPath(menu_path.clone()));
-            }
-            menu::open_at_cursor(file_menu(&menu_path));
-        }));
-        let drop_path = path.clone();
-        n.draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, w, h| {
-            if drop_target_is(&drop_path) && w > 4.0 && h > 4.0 {
-                b.fill_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 4.0, colors.primary_container);
-                b.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 4.0, colors.primary, 2.0);
-            }
-            if cut {
-                dashed_rect(b, x + 6.0, y + 5.0, w - 12.0, h - 10.0, fg);
-            }
-            let icon_top = grid_icon_top(mode);
-            // 绘制回调拿到的是节点绝对坐标：相对偏移必须加上 y，否则文字会画到窗口顶部。
-            let name_y = y + grid_name_top(mode);
-            let inner_w = (w - 2.0 * theme::VIEW_PAD_X).max(20.0);
-            let inner_x = x + theme::VIEW_PAD_X;
-            if !thumb {
-                let ix = inner_x + (inner_w - area) * 0.5;
-                icons::draw(b, ix, y + icon_top, area, area, g, colors);
-                if is_link {
-                    icons::draw_link_badge(b, ix, y + icon_top, area, area, colors);
-                }
-            }
-            // 改名时由输入框自己绘制蓝底白字选区，不再画白色边框框。
-            if !renaming {
-                let avail = inner_w - 6.0;
-                let shown = theme::ellipsize(&name, &st, avail);
-                let tw = measure(&shown, &st);
-                b.draw_text(inner_x + (inner_w - tw) * 0.5, name_y, &shown, &st, avail);
-            }
-        }));
-    }
-    // 缩略图和编辑框必须在同一个内容作用域里创建：两个作用域挂到同一节点时，
-    // 后一个 run_scope 会清掉前一个作用域挂的孩子，导致缩略图消失。
-    with_content_scope(node, move || {
-        if thumb {
-            let ts = area;
-            let top = grid_icon_top(mode);
-            let host = add_node(
-                Policy::Box(Alignment::TopCenter),
-                Modifier::new()
-                    .fill_max_size()
-                    .padding_ltrb(theme::VIEW_PAD_X, top, theme::VIEW_PAD_X, 0.0),
-            );
-            let p = thumb_path.clone();
-            with_content_scope(host, move || {
-                Image(Modifier::new().size(ts, ts), ImageSource::File(p.clone()));
-            });
-        }
-        // 编辑框最后挂，绘制层级在缩略图之上；grab_field 按 text_value 找节点，不依赖顺序。
-        if renaming {
-            rename_field(mode, path.clone());
-        }
-    });
-}
-
-/// 改名框相对单元格的顶部与高度：绘制与命中共用同一套几何。
-fn grid_rename_box(mode: ViewMode) -> (f32, f32) {
-    match mode {
-        ViewMode::LargeIcons => (80.0, 48.0),
-        ViewMode::MediumIcons => (52.0, 44.0),
-        _ => (0.0, 24.0),
-    }
-}
-
-fn rename_field(mode: ViewMode, path: PathBuf) {
-    let st = state::rename_text();
-    let grid = !matches!(mode, ViewMode::Details | ViewMode::List);
-    // 图标底边 = icon_top + icon_side；输入框从下一像素开始，避免底色压住图标/缩略图。
-    let (field_top, field_h) = grid_rename_box(mode);
-    let max_lines = match mode {
-        ViewMode::LargeIcons => 3,
-        ViewMode::MediumIcons => 2,
-        _ => 1,
-    };
-    let node = if grid {
-        add_node(
-            Policy::Box(Alignment::TopCenter),
-            Modifier::new()
-                .fill_max_size()
-                .height(field_h)
-                .padding_ltrb(0.0, field_top, 0.0, 4.0),
-        )
-    } else {
-        add_node(
-            Policy::Box(Alignment::CenterStart),
-            Modifier::new().fill_max_size().padding_ltrb(
-                theme::NAME_X - 2.0 + theme::VIEW_PAD_X,
-                2.0,
-                theme::RENAME_RIGHT + theme::VIEW_PAD_X,
-                2.0,
-            ),
-        )
-    };
-    with_content_scope(node.clone(), move || {
-        if grid {
-            BareTextFieldMultiline(
-                st.clone(),
-                "",
-                Modifier::new().fill_max_width().height(field_h),
-                max_lines,
-            );
-        } else {
-            BareTextField(st.clone(), "", Modifier::new().fill_max_width());
-        }
-        let target = path.clone();
-        set_on_submit(st.clone(), move || {
-            let text = state::rename_text().read_clone();
-            dispatch(Intent::CommitRename {
-                path: target.clone(),
-                name: text,
-            });
-        });
-    });
-    // 焦点和全选都只做一次：后台扫描触发重组时不要再抢焦点/重选已输入内容。
-    if state::take_field_focus(state::Field::Rename) {
-        set_field_accent_selection(st.clone(), true);
-        ctl::grab_field(node);
-    }
-}
-
-/// 键盘导航时把焦点行滚进视口；滚动几何由 compose-rs 句柄统一负责。
-fn keep_focus_visible() {
-    if state::row_count() == 0 {
-        LAST_FOCUS.set(None);
-        return;
-    }
-    let row = state::focus_row_index();
-    // 焦点没变（比如鼠标滚轮在滚）就别插手，否则会把焦点行强行滚回视口。
-    if LAST_FOCUS.get() == Some(row) {
-        return;
-    }
-    let Some(lazy) = current_list() else { return };
-    let Some((_, content, view)) = lazy.metrics() else {
-        return;
-    };
-    // 重组中途视口/内容高度还是 0，此时算滚动会把列表莫名其妙滚走；下一帧再试。
-    if view <= 0.0 || content <= 0.0 {
-        return;
-    }
-    // 视口就绪、本轮由我们接管：无论是否需要滚动都记账，之后滚轮就能自由滚动。
-    LAST_FOCUS.set(Some(row));
-    // 鼠标点选的行本来就在视口里，别把它往上拽；只有键盘导航才主动滚进视口。
-    if state::focus_scroll() {
-        lazy.scroll_index_into_view(row);
-    }
-}
-
-/// 空目录 / 搜索无结果 / 读取失败的居中提示。
-/// 空列表占位：读取中 / 搜索中不能写成「此文件夹为空」，否则会误导成目录真没内容。
-fn empty_state() {
-    let colors = theme_colors();
-    let msg = match state::error_text() {
-        Some(e) => e,
-        None if state::search_running() => "正在搜索…".to_string(),
-        None if state::in_search() || !state::query().is_empty() => {
-            "没有与搜索条件匹配的项目".to_string()
-        }
-        None if state::is_loading() => "正在读取…".to_string(),
-        _ => "此文件夹为空".to_string(),
-    };
-    let id = add_node(Policy::Leaf, Modifier::new().fill_max_width().height(120.0));
-    let st = theme::body(colors.on_surface_variant);
-    id.borrow_mut().draw = Some(Box::new(move |b: &mut DrawBuilder, x, y, w, _h| {
-        let tw = measure(&msg, &st);
-        b.draw_text(x + (w - tw) * 0.5, y + 24.0, &msg, &st, tw);
-    }));
-}
-
-// ══════════════════════════════ 右键菜单 ══════════════════════════════
-
-use menu::{Act, MItem, SortAct};
-
-/// 文件/文件夹右键菜单。
-pub fn file_menu(path: &PathBuf) -> Vec<Vec<MItem>> {
-    let e = state::entry_at(path);
-    let is_dir = e
-        .as_ref()
-        .map(|x| x.is_dir)
-        .unwrap_or_else(|| path.is_dir());
-    let multi = state::selected_count() > 1;
-    let mut targets = state::selected_paths();
-    if targets.is_empty() {
-        targets.push(path.clone());
-    }
-    let all_files = if multi {
-        targets.iter().all(|p| !p.is_dir())
-    } else {
-        !is_dir
-    };
-    let mut open_with_children = Vec::new();
-    if all_files {
-        let default_id = open_with::common_extension(&targets)
-            .and_then(|ext| state::default_open_with(&ext));
-        let mut apps = Vec::new();
-        for app in open_with::candidates(&targets).into_iter().take(8) {
-            let label = if default_id.as_ref() == Some(&app.id) {
-                format!("{} · {}", app.label, t("当前默认"))
-            } else {
-                app.label.clone()
-            };
-            apps.push(MItem::new(&label, Act::OpenWithApp(app)).at(Some(path.clone())));
-        }
-        open_with_children.push(apps);
-        open_with_children.push(vec![
-            MItem::new(&t("选择其他应用…"), Act::OpenWith).at(Some(path.clone())),
-        ]);
-    }
-    let in_trash = state::current_path().to_string_lossy() == crate::fs::places::TRASH_VIRTUAL;
-    let top = vec![
-        MItem::new(&t("打开"), Act::Open)
-            .hint("Enter")
-            .at(Some(path.clone())),
-        MItem::new(&t("打开方式"), Act::OpenWith)
-            .if_enabled(all_files)
-            .at(Some(path.clone()))
-            .submenu(open_with_children),
-        MItem::new(&t("在新建标签中打开"), Act::OpenTab)
-            .if_enabled(is_dir)
-            .at(Some(path.clone())),
-        MItem::new(&t("重命名"), Act::Rename)
-            .hint("F2")
-            .at(Some(path.clone())),
-    ];
-    let mut edit = if in_trash {
-        vec![
-            MItem::new(&t("还原"), Act::Restore),
-            MItem::new(&t("永久删除"), Act::DeletePerm).hint("Shift+Del"),
-        ]
-    } else {
-        vec![
-            MItem::new(&t("剪切"), Act::Cut).hint("Ctrl+X"),
-            MItem::new(&t("复制"), Act::Copy).hint("Ctrl+C"),
-            MItem::new(&t("粘贴"), Act::Paste)
-                .if_enabled(state::has_clipboard())
-                .hint("Ctrl+V"),
-            MItem::new(&t("删除"), Act::Delete).hint("Del"),
-            MItem::new(&t("永久删除"), Act::DeletePerm).hint("Shift+Del"),
-        ]
-    };
-    if multi && !in_trash {
-        edit.remove(2);
-    }
-    let mut tools = vec![
-        MItem::new(&t("在文件资源管理器中显示"), Act::OpenExplorer),
-        MItem::new(&t("在终端中打开"), Act::OpenTerminal),
-        MItem::new(&t("复制文件路径"), Act::CopyPath).at(Some(path.clone())),
-        MItem::new(&t("属性"), Act::Props)
-            .hint("Alt+Enter")
-            .at(Some(path.clone())),
-    ];
-    if !is_dir {
-        tools.insert(0, MItem::new(&t("快速预览"), Act::QuickLook).hint("空格"));
-    }
-    // 计算大小走后台递归统计，目录和多选目录同样适用。
-    tools.push(MItem::new(&t("计算大小"), Act::ComputeSize).at(Some(path.clone())));
-    // 递归搜索的结果散落在各层子目录，需要能跳回它所在的文件夹。
-    if state::in_search() {
-        if let Some(parent) = path.parent() {
-            tools.insert(
-                0,
-                MItem::new(&t("打开文件位置"), Act::Go).at(Some(parent.to_path_buf())),
-            );
-        }
-    }
-    vec![top, edit, tools]
-}
-
-/// 列表空白处右键：作用于当前目录。
-pub fn blank_menu() -> Vec<Vec<MItem>> {
-    let modes = [
-        ViewMode::Details,
-        ViewMode::LargeIcons,
-        ViewMode::MediumIcons,
-        ViewMode::List,
-    ];
-    let cur = state::current_path();
-    let in_trash = cur.to_string_lossy() == crate::fs::places::TRASH_VIRTUAL;
-    let mut view: Vec<MItem> = modes
-        .iter()
-        .map(|m| MItem::new(&t(m.label()), Act::View(*m)).check(state::view_mode() == *m))
-        .collect();
-    view.push(MItem::new(&t("显示隐藏的项目"), Act::ToggleHidden).check(state::hidden_shown()));
-    let mut sections = vec![
-        vec![
-            MItem::new(&t("新建文件夹"), Act::NewFolder)
-                .hint("Ctrl+Shift+N")
-                .if_enabled(!in_trash),
-            MItem::new(&t("新建文本文档"), Act::NewFile).if_enabled(!in_trash),
-        ],
-        vec![
-            MItem::new(&t("清空回收站"), Act::EmptyTrash).if_enabled(in_trash),
-            MItem::new(&t("粘贴"), Act::Paste)
-                .if_enabled(!in_trash && state::has_clipboard())
-                .hint("Ctrl+V"),
-            MItem::new(&t("刷新"), Act::Refresh).hint("F5"),
-            MItem::new(&t("撤销"), Act::Undo)
-                .if_enabled(!in_trash && state::can_undo())
-                .hint("Ctrl+Z"),
-            MItem::new(&t("重做"), Act::Redo)
-                .if_enabled(!in_trash && state::can_redo())
-                .hint("Ctrl+Y"),
-        ],
-        vec![
-            MItem::new(&t("全选"), Act::SelectAll).hint("Ctrl+A"),
-            MItem::new(&t("反选"), Act::Invert).hint("Ctrl+I"),
-        ],
-        vec![
-            MItem::new(&t("在文件资源管理器中显示"), Act::Reveal).at(Some(cur.clone())),
-            MItem::new(&t("在终端中打开"), Act::OpenTerminal),
-        ],
-        vec![MItem::new(&t("属性"), Act::Props)],
-    ];
-    let recent: Vec<MItem> = state::recent_paths()
-        .into_iter()
-        .filter(|p| p != &cur && p.exists())
-        .map(|p| {
-            let label = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.to_string_lossy().into_owned());
-            MItem::new(&label, Act::Go).at(Some(p))
+    let double = {
+        LAST_CLICK.with(|last| {
+            let mut last = last.borrow_mut();
+            let hit = last.0 == row && now.duration_since(last.1).as_millis() < 400;
+            *last = (row, now);
+            hit
         })
-        .collect();
-    if !recent.is_empty() {
-        sections.push(vec![MItem::new(&t("最近访问"), Act::Go).submenu(vec![recent])]);
-    }
-    sections.push(view);
-    sections
-}
-
-/// 工具栏「新建」下拉。
-pub fn new_menu() -> Vec<Vec<MItem>> {
-    let dir_ok = !state::is_virtual(&state::current_path());
-    vec![vec![
-        MItem::new(&t("文件夹"), Act::NewFolder).if_enabled(dir_ok),
-        MItem::new(&t("文本文档"), Act::NewFile).if_enabled(dir_ok),
-    ]]
-}
-
-/// 工具栏「排序方式」下拉。
-pub fn sort_menu() -> Vec<Vec<MItem>> {
-    let s = state::sort_spec();
-    let mut items = vec![
-        sort_item(&t("名称"), SortKey::Name, s.key, s.asc),
-        sort_item(&t("修改日期"), SortKey::Modified, s.key, s.asc),
-        sort_item(&t("类型"), SortKey::Type, s.key, s.asc),
-        sort_item(&t("权限"), SortKey::Permissions, s.key, s.asc),
-        sort_item(&t("所有者"), SortKey::Owner, s.key, s.asc),
-        sort_item(&t("大小"), SortKey::Size, s.key, s.asc),
-    ];
-    items.extend(vec![
-        MItem::new(&t("递增"), Act::Sort(SortAct::Asc(true))).check(s.asc),
-        MItem::new(&t("递减"), Act::Sort(SortAct::Asc(false))).check(!s.asc),
-        MItem::new(&t("文件夹置顶"), Act::Sort(SortAct::FoldersFirst(true))).check(s.folders_first),
-    ]);
-    vec![items]
-}
-
-fn sort_item(label: &str, k: SortKey, cur: SortKey, asc: bool) -> MItem {
-    let checked = k == cur;
-    let suffix = if checked {
-        if asc { " ↑" } else { " ↓" }
-    } else {
-        ""
     };
-    MItem::new(&format!("{label}{suffix}"), Act::Sort(SortAct::Key(k))).check(checked)
+    let (ctrl, shift) = state::mods();
+    dispatch(Intent::ClickRow { row, ctrl, shift });
+    if double {
+        if let Some(e) = state::row_entry(row) {
+            dispatch(Intent::Open {
+                path: e.path,
+                is_dir: e.is_dir,
+            });
+        }
+    }
 }
 
-/// 工具栏「查看」下拉。
-pub fn view_menu() -> Vec<Vec<MItem>> {
-    let m = state::view_mode();
-    vec![
-        [
-            ViewMode::Details,
-            ViewMode::LargeIcons,
-            ViewMode::MediumIcons,
-            ViewMode::List,
-        ]
-        .iter()
-        .map(|v| MItem::new(&t(v.label()), Act::View(*v)).check(m == *v))
-        .collect(),
-        vec![
-            MItem::new(&t("显示隐藏的项目"), Act::ToggleHidden).check(state::hidden_shown()),
-            MItem::new(&t("预览窗格"), Act::TogglePreview)
-                .check(state::preview_open())
-                .hint("Ctrl+P"),
-            MItem::new(&t("深色主题"), Act::ToggleDark).check(state::is_dark()),
-        ],
-    ]
+pub fn row_context(row: usize) {
+    claim_focus();
+    if let Some(e) = state::row_entry(row) {
+        // 对齐资源管理器：右键已选中的项保持多选，只把焦点挪过去；
+        // 右键未选中的项才塌缩成单选。这样「重命名」改的是右键那项，
+        // 复制/删除等仍作用于整个选中集。
+        let in_selection = state::peek(|m| m.tab().selected.contains(&e.path));
+        if in_selection {
+            dispatch(Intent::FocusPath(e.path));
+        } else {
+            dispatch(Intent::SelectPath(e.path));
+        }
+    }
+    menu::open_context_at(menu::ContextTarget::File);
 }
 
-/// 工具栏「筛选器」下拉。
-pub fn filter_menu() -> Vec<Vec<MItem>> {
-    let cur = state::category();
-    [
-        Category::All,
-        Category::Folder,
-        Category::Document,
-        Category::Image,
-        Category::Music,
-        Category::Video,
-        Category::Archive,
-        Category::Exec,
-    ]
-    .iter()
-    .map(|c| MItem::new(&t(c.label()), Act::Category(*c)).check(*c == cur))
-    .collect::<Vec<_>>()
-    .chunks(4)
-    .map(|s| s.to_vec())
-    .collect()
+fn focused_index() -> usize {
+    let count = state::row_count();
+    let focus = state::peek(|m| m.tab().focus.clone());
+    (0..count).find(|&i| {
+        state::row_entry(i).is_some_and(|e| focus.as_deref() == Some(e.path.as_path()))
+    }).unwrap_or(0)
+}
+
+fn grid_start(cols: usize, visible_rows: usize, count: usize, focus_idx: usize) -> usize {
+    let visible = cols * visible_rows;
+    let start = grid_scroll_start(cols, visible, count);
+    // 只有键盘导航要跟随焦点；滚轮滚动时保持用户滚动到的位置，别被拽回顶部。
+    if !state::focus_scroll() {
+        return start;
+    }
+    let focus_row = focus_idx / cols;
+    let start_row = start / cols;
+    if focus_row < start_row {
+        set_scroll(focus_row * cols);
+    } else if focus_row >= start_row + visible_rows {
+        set_scroll((focus_row + 1).saturating_sub(visible_rows) * cols);
+    }
+    grid_scroll_start(cols, visible, count)
+}
+
+fn set_scroll(value: usize) {
+    SCROLL.with(|s| s.set(value));
+}
+
+/// 把窗口内坐标换算成可见行号；超出内容返回 None。
+pub fn row_at(x: f32, y: f32, left: f32, top: f32, width: f32) -> Option<usize> {
+    let count = state::row_count();
+    if matches!(state::view_mode(), state::ViewMode::LargeIcons | state::ViewMode::MediumIcons) {
+        let medium = state::view_mode() == state::ViewMode::MediumIcons;
+        let (cell_w, cell_h) = grid_cell_size(medium);
+        if x < left || y < top { return None; }
+        let cols = ((width / cell_w).floor() as usize).max(1);
+        let rows = ((height_hint() / cell_h).ceil() as usize).max(1);
+        let start = grid_start(cols, rows, count, focused_index());
+        let col = ((x - left) / cell_w).floor() as usize;
+        let row = ((y - top) / cell_h).floor() as usize;
+        if col >= cols { return None; }
+        let i = start + row * cols + col;
+        if i >= count { return None; }
+        let e = state::row_entry(i)?;
+        let lx = x - left - col as f32 * cell_w;
+        let ly = y - top - row as f32 * cell_h;
+        let hit = grid_item_hit_rects(cell_w, e.display_name(), medium).into_iter().any(|(rx, ry, rw, rh)| {
+            lx >= rx && lx <= rx + rw && ly >= ry && ly <= ry + rh
+        });
+        return hit.then_some(i);
+    }
+    if y < top + HEADER_H {
+        return None;
+    }
+    let visible = (height_hint() / ROW_H).floor().max(1.0) as usize;
+    let start = scroll_start(count, visible);
+    let i = start + ((y - top - HEADER_H) / ROW_H).floor() as usize;
+    (i < count).then_some(i)
+}
+
+fn height_hint() -> f32 {
+    let (_, vh) = state::viewport();
+    (vh - 40.0 - 46.0 - 40.0 - 26.0).max(0.0)
+}
+
+fn icon_for(e: &crate::fs::entry::FsEntry) -> &'static str {
+    if e.is_dir {
+        icons::FOLDER
+    } else {
+        match e.ext.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => icons::IMAGE,
+            "mp4" | "mkv" | "avi" | "webm" => icons::VIDEO,
+            "mp3" | "wav" | "flac" | "ogg" => icons::AUDIO,
+            "zip" | "rar" | "7z" | "tar" | "gz" => icons::ARCHIVE,
+            "rs" | "py" | "js" | "ts" | "c" | "cpp" | "sh" => icons::CODE,
+            _ => icons::FILE,
+        }
+    }
+}
+
+/// 估算文本宽度：ASCII 约 0.62 em（框架默认 0.55 偏窄，实测会溢出底色，故留余量），
+/// 中文等宽字符按 1 em。
+pub fn text_width(s: &str, size: f32) -> f32 {
+    s.chars().map(|c| if c.is_ascii() { 0.62 } else { 1.0 }).sum::<f32>() * size
+}
+
+/// 把文件名按格子宽度折成最多 `max_lines` 行，每行居中；超出部分末行加省略号。
+/// 按「字符」贪心折行（不拆词），中文按整字宽参与。
+pub fn wrap_label(name: &str, max_width: f32, size: f32, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut width = 0.0f32;
+    for c in name.chars() {
+        let cw = if c.is_ascii() { 0.62 } else { 1.0 } * size;
+        if !current.is_empty() && width + cw > max_width {
+            lines.push(std::mem::take(&mut current));
+            width = 0.0;
+        }
+        current.push(c);
+        width += cw;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let mut trimmed = String::new();
+            let mut tw = 0.0f32;
+            let ellipsis = text_width("…", size);
+            for c in last.chars() {
+                let cw = if c.is_ascii() { 0.62 } else { 1.0 } * size;
+                if tw + cw + ellipsis > max_width {
+                    break;
+                }
+                trimmed.push(c);
+                tw += cw;
+            }
+            *last = format!("{trimmed}…");
+        }
+    }
+    lines
+}
+
+fn draw_grid(x: f32, y: f32, w: f32, h: f32, medium: bool) {
+    let c = currentColorScheme();
+    // 图标区域宽高比对齐参考图：w/h≈1.143，整体占满该区域。
+    let (cell_w, cell_h) = grid_cell_size(medium);
+    let (icon_w, icon_h, icon_top) = grid_icon_box(medium);
+    let cols = ((w / cell_w).floor() as usize).max(1);
+    let rows_visible = ((h / cell_h).ceil() as usize).max(1);
+    let shown = cols * rows_visible;
+    let count = state::row_count();
+    let start = grid_start(cols, rows_visible, count, focused_index());
+    let selected = state::selected_paths();
+    let preview = marquee_preview();
+
+    for i in 0..shown.min(count.saturating_sub(start)) {
+        let row = start + i;
+        let Some(e) = state::row_entry(row) else { continue };
+        let cx = x + (i % cols) as f32 * cell_w;
+        let cy = y + (i / cols) as f32 * cell_h;
+        let is_selected = selected.contains(&e.path) || preview.contains(&e.path);
+        if is_selected {
+            // 每边留 12px，单元格之间形成 24px 空白，便于起手拖框选。
+            widgets::rrect(cx + GRID_GAP_MARGIN, cy + GRID_GAP_MARGIN,
+                cell_w - 2.0 * GRID_GAP_MARGIN, cell_h - 2.0 * GRID_GAP_MARGIN,
+                8.0, c.primaryContainer);
+        }
+        let ix = cx + (cell_w - icon_w) / 2.0;
+        let iy = cy + icon_top;
+        let is_image = matches!(e.ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico" | "webp");
+        if !(is_image && super::image::draw_fit(&e.path, ix, iy, icon_w, icon_h)) {
+            icons::entry_icon_wh(&e, ix, iy, icon_w, icon_h);
+        }
+        let label_y = iy + icon_h + GRID_LABEL_GAP;
+        // 折行宽度收在选中底色以内并留 2px 内边距，避免末字符露到底色外。
+        let lines = wrap_label(e.display_name(), cell_w - 2.0 * GRID_GAP_MARGIN - 4.0, GRID_LABEL_SIZE, 3);
+        for (li, line) in lines.iter().enumerate() {
+            let tw = text_width(line, GRID_LABEL_SIZE);
+            widgets::text(line, cx + (cell_w - tw).max(0.0) / 2.0,
+                label_y + li as f32 * GRID_LABEL_LINE_H, GRID_LABEL_SIZE, c.onSurface);
+        }
+        // 只给图标和文字行登记点击；格子内其它区域保持空白，可供拖框选起手。
+        let row_i = row;
+        for (rx, ry, rw, rh) in grid_item_hit_rects(cell_w, e.display_name(), medium) {
+            widgets::click(cx + rx, cy + ry, rw, rh, move || row_click(row_i));
+        }
+    }
+}
+
+/// 列表视图：紧凑单行，只显示图标与名称，区别于详情表格。
+/// 就地改名输入框：覆盖在网格格子/列表行的名称区域，Enter 提交、Esc 取消。
+pub fn draw_rename_overlay(x: f32, y: f32, w: f32, h: f32) {
+    let Some(row) = state::rename_row() else { return };
+    let count = state::row_count();
+    let mode = state::view_mode();
+    let (rx, ry, rw, rh) = match mode {
+        state::ViewMode::LargeIcons | state::ViewMode::MediumIcons => {
+            let (cell_w, cell_h) = grid_cell_size(mode == state::ViewMode::MediumIcons);
+            let cols = ((w / cell_w).floor() as usize).max(1);
+            let visible_rows = ((h / cell_h).ceil() as usize).max(1);
+            let start = grid_scroll_start(cols, cols * visible_rows, count);
+            if row < start || row >= start + cols * visible_rows {
+                return;
+            }
+            let i = row - start;
+            (
+                x + (i % cols) as f32 * cell_w + GRID_GAP_MARGIN,
+                y + (i / cols) as f32 * cell_h + cell_h - GRID_GAP_MARGIN - 40.0,
+                cell_w - 2.0 * GRID_GAP_MARGIN,
+                40.0,
+            )
+        }
+        state::ViewMode::List => {
+            let row_h = 24.0f32;
+            let visible = ((h / row_h).floor() as usize).max(1);
+            let start = scroll_start(count, visible);
+            if row < start || row >= start + visible {
+                return;
+            }
+            (x + 28.0, y + (row - start) as f32 * row_h - 1.0, w - 36.0, 26.0)
+        }
+        state::ViewMode::Details => {
+            let visible = ((h - HEADER_H) / ROW_H).floor().max(0.0) as usize;
+            let start = scroll_start(count, visible);
+            if row < start || row >= start + visible {
+                return;
+            }
+            (x + 30.0, y + HEADER_H + (row - start) as f32 * ROW_H + 1.0, 260.0, 26.0)
+        }
+    };
+    let focus = remember(|| mutableStateOf(0usize));
+    let field = remember(|| InputFieldState::new(state::rename_text(), focus, 3));
+    if state::take_field_focus(state::Field::Rename) {
+        field.focus();
+        // Win11 风格：默认全选主名、保留扩展名，直接输入不会改掉文件类型。
+        // 文件夹与点开头的文件没有「主名/后缀」之分，整体全选。
+        let name = state::rename_text().get();
+        let is_dir = state::peek(|m| {
+            m.tab().row(row).map(|e| e.is_dir).unwrap_or(false)
+        });
+        let end = if is_dir || name.starts_with('.') {
+            name.chars().count()
+        } else {
+            name.rfind('.')
+                .map(|i| name[..i].chars().count())
+                .unwrap_or_else(|| name.chars().count())
+        };
+        field.beginSelection(0);
+        field.extendSelectionTo(end);
+    }
+    // 紧凑行内编辑不显示浮动标签，避免标签与正文挤在同一行重叠。
+    InputField(field, String::new(), String::new(), rx, ry, rw, rh, false);
+}
+
+fn draw_list(x: f32, y: f32, w: f32, h: f32) {
+    let c = currentColorScheme();
+    let row_h = 24.0f32;
+    let visible = ((h / row_h).floor() as usize).max(1);
+    let count = state::row_count();
+    let start = scroll_start(count, visible);
+    let focus_path = state::peek(|m| m.tab().focus.clone());
+    let selected = state::selected_paths();
+    let preview = marquee_preview();
+    for i in 0..visible.min(count.saturating_sub(start)) {
+        let row = start + i;
+        let Some(e) = state::row_entry(row) else { continue };
+        let ry = y + i as f32 * row_h;
+        let is_selected = selected.contains(&e.path) || preview.contains(&e.path);
+        widgets::row_bg(x, ry, w, row_h, is_selected, false);
+        if focus_path.as_deref() == Some(e.path.as_path()) {
+            widgets::rect(x, ry, 3.0, row_h, c.primary);
+        }
+        icons::entry_icon(&e, x + 8.0, ry + 2.0, 18.0);
+        widgets::text(e.display_name(), x + 32.0, ry + 5.0, 12.0, c.onSurface);
+        let row_i = row;
+        widgets::click(x, ry, w, row_h, move || row_click(row_i));
+    }
+}
+
+/// 滚动条可滚范围（项数）：网格必须与 `grid_max_scroll` 一致，行列用 `count - visible`。
+/// 否则滑块到顶/到底后滚轮还能继续滚，拖动与点击轨道却停住。
+fn scrollbar_range(mode: state::ViewMode, count: usize, visible: usize, cols: usize) -> usize {
+    match mode {
+        state::ViewMode::LargeIcons | state::ViewMode::MediumIcons => grid_max_scroll(cols, visible, count),
+        _ => count.saturating_sub(visible),
+    }
+}
+
+/// 滚动条几何：`(轨道 y, 轨道高, 滑块高, 可滚动范围, 当前滚动)`。
+/// 绘制与命中共用同一套算法，避免拖动条和视觉错位；内容不足一屏返回 None。
+fn scrollbar_metrics(pane_w: f32, pane_y: f32, pane_h: f32) -> Option<(f32, f32, f32, usize, usize)> {
+    let count = state::row_count();
+    if count == 0 {
+        return None;
+    }
+    let mode = state::view_mode();
+    let (scroll, visible, range) = match mode {
+        state::ViewMode::LargeIcons | state::ViewMode::MediumIcons => {
+            let (cell_w, cell_h) = grid_cell_size(mode == state::ViewMode::MediumIcons);
+            let cols = ((pane_w / cell_w).floor() as usize).max(1);
+            let visible = cols * ((pane_h / cell_h).ceil() as usize).max(1);
+            (grid_scroll_start(cols, visible, count), visible, scrollbar_range(mode, count, visible, cols))
+        }
+        state::ViewMode::List => {
+            let visible = ((pane_h / ROW_H).floor() as usize).max(1);
+            (SCROLL.with(|s| s.get()), visible, scrollbar_range(mode, count, visible, 1))
+        }
+        state::ViewMode::Details => {
+            let visible = ((pane_h - HEADER_H) / ROW_H).floor().max(0.0) as usize;
+            (SCROLL.with(|s| s.get()), visible, scrollbar_range(mode, count, visible, 1))
+        }
+    };
+    if visible == 0 || range == 0 {
+        return None;
+    }
+    let track_h = pane_h - 12.0;
+    // 滑块占比 = 可见项 /（可见项 + 可滚上限），与 range 严格对应，
+    // 保证滑块从顶拖到底正好覆盖 [0, range]，与滚轮上限一致。
+    let thumb_h = (visible as f32 / (visible + range) as f32 * track_h).max(18.0).min(track_h);
+    Some((pane_y + 6.0, track_h, thumb_h, range, scroll.min(range)))
+}
+
+/// 中间视图滚动条：细轨道 + 细滑块，内容不足一屏时不画。
+fn draw_scrollbar(x: f32, y: f32, w: f32, h: f32) {
+    let Some((track_y, track_h, thumb_h, range, scroll)) = scrollbar_metrics(w, y, h) else {
+        return;
+    };
+    let active = super::hover::current() == super::hover::HoverTarget::Scrollbar(0);
+    widgets::thin_scrollbar(x + w - 2.0, track_y, track_h, thumb_h, range, scroll, active);
+}
+
+/// 中间视图滚动条命中（全局坐标）：滑块/轨道交互复用 rustmp 控件层。
+pub fn scrollbar_hit(
+    x: f32,
+    y: f32,
+    pane_x: f32,
+    pane_y: f32,
+    pane_w: f32,
+    pane_h: f32,
+) -> Option<crate::ui::ScrollDrag> {
+    let (track_y, track_h, thumb_h, range, scroll) = scrollbar_metrics(pane_w, pane_y, pane_h)?;
+    let bar_right = pane_x + pane_w - 2.0;
+    if x < bar_right - 9.0 || x > bar_right + 3.0 {
+        return None;
+    }
+    rustmp::material3::scrollbar::scrollbarHit(y, track_y, track_h, thumb_h, range, scroll)
+}
+
+/// 拖动滚动条时设置滚动位置；与滚轮一样触发重组。
+pub fn set_scroll_from_drag(value: usize) {
+    let mode = state::view_mode();
+    let value = if matches!(mode, state::ViewMode::LargeIcons | state::ViewMode::MediumIcons) {
+        let cols = grid_cols(mode == state::ViewMode::MediumIcons);
+        value / cols * cols
+    } else {
+        value
+    };
+    let changed = SCROLL.with(|s| {
+        let changed = s.get() != value;
+        s.set(value);
+        changed
+    });
+    if changed {
+        state::bump();
+    }
+}
+
+/// 详情表头四列的 `(SortKey, 列序号, 标题)`，绘制与命中共用。
+const HEADER_COLUMNS: [(SortKey, u8, &str); 4] = [
+    (SortKey::Name, 0, "名称"),
+    (SortKey::Modified, 1, "修改日期"),
+    (SortKey::Type, 2, "类型"),
+    (SortKey::Size, 3, "大小"),
+];
+
+/// 表头列矩形（详情视图局部坐标）：与 `draw()` 中的列宽严格一致。
+fn header_rect(col: u8, x: f32, w: f32) -> (f32, f32) {
+    match col {
+        0 => (x + 36.0, w - 286.0),
+        1 => (x + w - 250.0, 110.0),
+        2 => (x + w - 140.0, 76.0),
+        _ => (x + w - 64.0, 64.0),
+    }
+}
+
+/// 表头列命中（全局坐标）；返回列序号。
+pub fn header_column_hit(x: f32, y: f32, pane_x: f32, pane_y: f32, pane_w: f32) -> Option<u8> {
+    if y < pane_y || y >= pane_y + HEADER_H {
+        return None;
+    }
+    // 与绘制时 click 的注册顺序一致：后注册的列（靠右）优先命中重叠的 4px。
+    HEADER_COLUMNS.iter().rev().find_map(|&(_, col, _)| {
+        let (cx, cw) = header_rect(col, pane_x, pane_w);
+        let hit_x = cx - 4.0;
+        let hit_w = cw + 4.0;
+        (x >= hit_x && x <= hit_x + hit_w).then_some(col)
+    })
+}
+
+/// 详情表头列：当前排序列高亮并带升/降序箭头，悬停列浅底，点击 dispatch `SortBy`。
+fn draw_header_cell(key: SortKey, col: u8, label: &str, cx: f32, cw: f32, y: f32) {
+    let c = currentColorScheme();
+    let sort = state::sort_spec();
+    let active = sort.key == key;
+    let hovered = super::hover::current() == super::hover::HoverTarget::Header(col);
+    if hovered && !active {
+        widgets::rect(cx - 4.0, y, cw + 4.0, HEADER_H - 1.0, c.surfaceContainerHigh);
+    }
+    widgets::text(label, cx, y + 8.0, 13.0, if active { c.onSurface } else { c.onSurfaceVariant });
+    if active {
+        widgets::text(
+            if sort.asc { "▲" } else { "▼" },
+            cx + text_width(label, 13.0) + 4.0,
+            y + 8.0,
+            11.0,
+            c.primary,
+        );
+    }
+    widgets::click(cx - 4.0, y, cw + 4.0, HEADER_H - 1.0, move || {
+        dispatch(Intent::SortBy(key));
+    });
+}
+
+pub fn draw(x: f32, y: f32, w: f32, h: f32) {
+    match state::view_mode() {
+        state::ViewMode::LargeIcons => {
+            draw_grid(x, y, w, h, false);
+            draw_scrollbar(x, y, w, h);
+            return;
+        }
+        state::ViewMode::MediumIcons => {
+            draw_grid(x, y, w, h, true);
+            draw_scrollbar(x, y, w, h);
+            return;
+        }
+        state::ViewMode::List => {
+            draw_list(x, y, w, h);
+            draw_scrollbar(x, y, w, h);
+            return;
+        }
+        state::ViewMode::Details => {}
+    }
+    let c = currentColorScheme();
+    let hover = super::hover::current();
+    for &(key, col, label) in &HEADER_COLUMNS {
+        let (cx, cw) = header_rect(col, x, w);
+        draw_header_cell(key, col, label, cx, cw, y);
+    }
+    widgets::divider(x, y + HEADER_H - 1.0, w);
+
+    let count = state::row_count();
+    let visible = ((h - HEADER_H) / ROW_H).floor().max(0.0) as usize;
+    let focus_path = state::peek(|m| m.tab().focus.clone());
+    let focus_idx = (0..count).find(|&i| {
+        state::row_entry(i).is_some_and(|e| focus_path.as_deref() == Some(e.path.as_path()))
+    }).unwrap_or(0);
+    let selected = state::selected_paths();
+    let preview = marquee_preview();
+    let mut scroll = scroll_start(count, visible);
+    // 滚轮滚动时保持用户位置，只有键盘导航才跟随焦点。
+    if state::focus_scroll() {
+        if focus_idx < scroll {
+            set_scroll(focus_idx);
+        } else if focus_idx >= scroll + visible {
+            set_scroll(focus_idx + 1 - visible);
+        }
+        scroll = scroll_start(count, visible);
+    }
+
+    for i in 0..visible.min(count.saturating_sub(scroll)) {
+        let row = scroll + i;
+        let Some(e) = state::row_entry(row) else { continue };
+        let ry = y + HEADER_H + i as f32 * ROW_H;
+        let is_selected = selected.contains(&e.path) || preview.contains(&e.path);
+        let is_focus = focus_path.as_deref() == Some(e.path.as_path());
+        let is_hover = hover == super::hover::HoverTarget::ListRow(row);
+        widgets::row_bg(x, ry, w, ROW_H, is_selected, is_hover && !is_selected);
+        if is_focus {
+            widgets::rect(x, ry, 3.0, ROW_H, c.primary);
+        }
+        icons::entry_icon(&e, x + 8.0, ry + 4.0, 18.0);
+        widgets::text(e.display_name(), x + 34.0, ry + 6.0, 13.0, c.onSurface);
+        let mtime = format::format_mtime(e.mtime_ms);
+        widgets::text(&mtime, x + w - 250.0, ry + 6.0, 12.0, c.onSurfaceVariant);
+        let type_text = e.virtual_type.clone().unwrap_or_else(|| e.ext.to_uppercase());
+        widgets::text(&type_text, x + w - 140.0, ry + 6.0, 12.0, c.onSurfaceVariant);
+        let size = format::human_size(e.size, e.is_dir);
+        widgets::text(&size, x + w - 64.0, ry + 6.0, 12.0, c.onSurfaceVariant);
+        let row_i = row;
+        widgets::click(x, ry, w, ROW_H, move || row_click(row_i));
+    }
+    draw_scrollbar(x, y, w, h);
 }
 
 #[cfg(test)]
@@ -1625,284 +901,108 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pane_width_reuses_last_valid_width_when_rect_unavailable() {
-        let _guard = state::UI_TEST_LOCK.lock().unwrap();
-        CURRENT_LIST.with(|h| *h.borrow_mut() = None);
-        LAST_PANE_WIDTH.set(0.0);
-        // 从未拿到过有效宽度时仍返回 None，交给视口估算兜首帧。
-        assert_eq!(pane_width(), None);
-
-        // 记下拖过 splitter 后的真实宽度；矩形暂时不可用时必须沿用它，
-        // 否则 grid_cols 会退回初始比例估算，列数在 10/11 之间跳。
-        LAST_PANE_WIDTH.set(1000.0);
-        assert_eq!(pane_width(), Some(1000.0));
-        assert_eq!(grid_cols(96.0), cols_from_width(1000.0, 96.0));
-        LAST_PANE_WIDTH.set(0.0);
+    fn wrap_label_folds_long_name_into_lines_and_ellipsizes() {
+        // 折成多行并按最大行数截断，末行以省略号收尾，每行宽度都不越界。
+        let lines = wrap_label("abcdefghijklmnopqrst", 26.0, 11.0, 3);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[2].ends_with('…'));
+        assert_eq!(lines.concat().replace('…', ""), "abcdefgh");
+        let long = wrap_label("易生标准营销单格式测试_20260815最终版", 40.0, 11.0, 3);
+        assert_eq!(long.len(), 3);
+        assert!(long[2].ends_with('…'));
+        for line in lines.iter().chain(long.iter()) {
+            assert!(text_width(line, 11.0) <= 40.0 + 0.01, "行宽越界: {line}");
+        }
     }
 
     #[test]
-    fn grid_columns_from_width() {
-        // 116px 单元格：常见列表宽度约 800px 应得 6 列，不能因首帧窄宽度退化成 1 列。
-        assert_eq!(cols_from_width(800.0, 116.0), 6);
-        assert_eq!(cols_from_width(420.0, 116.0), 3);
-        assert_eq!(cols_from_width(100.0, 116.0), 1);
-        assert_eq!(cols_from_width(800.0, 0.0), 1);
+    fn wrap_label_short_name_stays_single_line() {
+        let lines = wrap_label("报告.pdf", 100.0, 11.0, 3);
+        assert_eq!(lines, vec!["报告.pdf".to_string()]);
     }
 
     #[test]
-    fn file_menu_copy_path_targets_clicked_item() {
-        let _guard = state::UI_TEST_LOCK.lock().unwrap();
-        state::with_model(|m| {
-            m.tab_mut().selected.clear();
-            m.tab_mut().search = None;
-        });
-        let path = PathBuf::from("/tmp/track.svg");
-        let sections = file_menu(&path);
-        let item = sections
-            .iter()
-            .flatten()
-            .find(|i| i.act == Act::CopyPath)
-            .expect("文件右键菜单应有复制文件路径");
+    fn grid_cells_leave_blank_gap_for_marquee() {
+        let (mw, mh) = grid_cell_size(true);
+        let (lw, lh) = grid_cell_size(false);
+        assert_eq!(mw, 110.0);
+        assert_eq!(mh, 136.0);
+        assert_eq!(lw, 130.0);
+        assert_eq!(lh, 156.0);
+        // 内容区宽度沿用旧值，新增尺寸全部转化为格间空白。
+        assert_eq!(mw - 2.0 * GRID_GAP_MARGIN, 86.0);
+        assert_eq!(lw - 2.0 * GRID_GAP_MARGIN, 106.0);
+        assert_eq!(GRID_GAP_MARGIN * 2.0, 24.0);
+    }
+
+    #[test]
+    fn grid_scroll_start_snaps_to_whole_row() {
+        // cols=6, 可见 5 行(30 项), count=63 → 上限 (11-5)*6=36，滚到底时最后一行贴底。
+        let _guard = crate::state::UI_TEST_LOCK.lock().unwrap();
+        let (cols, visible, count) = (6, 30, 63);
+        set_scroll(7);
+        assert_eq!(grid_scroll_start(cols, visible, count), 6);
+        set_scroll(25);
+        assert_eq!(grid_scroll_start(cols, visible, count), 24);
+        set_scroll(999);
+        assert_eq!(grid_scroll_start(cols, visible, count), 36);
+        set_scroll(0);
+    }
+
+    #[test]
+    fn grid_item_hit_covers_only_icon_and_label() {
+        let (cw, _) = grid_cell_size(true);
+        let rects = grid_item_hit_rects(cw, "图片", true);
+        assert_eq!(rects.len(), 2);
+        let (ix, iy, iw, ih) = rects[0];
+        let (tx, ty, tw, th) = rects[1];
+        assert!(ix + iw / 2.0 >= ix && iy + ih / 2.0 >= iy);
+        assert!(tx + tw / 2.0 >= tx && ty + th / 2.0 >= ty);
+        // 图标上方留白与图标/文字之间的空隙都不是命中区。
+        let blank_top = (ix + iw / 2.0, iy - 4.0);
+        let blank_mid = (ix + iw / 2.0, iy + ih + (ty - iy - ih) / 2.0);
+        for rect in &rects {
+            for (px, py) in [blank_top, blank_mid] {
+                assert!(px < rect.0 || px > rect.0 + rect.2 || py < rect.1 || py > rect.1 + rect.3);
+            }
+        }
+    }
+
+    #[test]
+    fn header_column_hit_covers_four_columns() {
+        let (px, py, pw) = (220.0, 126.0, 700.0);
+        let cy = py + HEADER_H / 2.0;
+        for &(_, col, _) in &HEADER_COLUMNS {
+            let (cx, cw) = header_rect(col, px, pw);
+            let mut hit_x = cx - 4.0;
+            if col == 0 {
+                hit_x = cx + cw * 0.5;
+            }
+            assert_eq!(header_column_hit(hit_x, cy, px, py, pw), Some(col), "列 {col}");
+        }
+        assert_eq!(header_column_hit(px, py + HEADER_H + 2.0, px, py, pw), None);
+    }
+
+    #[test]
+    fn grid_scrollbar_range_matches_scroll_limit() {
+        // 网格滚动条可滚范围必须等于 grid_scroll_start 上限（最后一行贴底），
+        // 否则内容到底时滑块还没到底，或滑块到底后滚轮还能继续滚。
+        let cols = 5;
+        let count = 63;
+        let visible = cols * 5; // 25 项 / 5 行
+        let max_start = grid_max_scroll(cols, visible, count);
+        assert_eq!(max_start, 40); // ceil(63/5)=13 行 - 5 行 = 8 行 = 40 项
         assert_eq!(
-            item.path.as_deref(),
-            Some(path.as_path()),
-            "复制的应是右键点击的文件完整路径，而不是当前目录"
+            scrollbar_range(state::ViewMode::LargeIcons, count, visible, cols),
+            max_start,
         );
-    }
-
-    #[test]
-    fn rect_items_uses_current_grid_columns() {
-        // 大图标：容器宽 1057、8 列、行高 132。第二格图标中心的点必须命中索引 1；
-        // 若沿用详情视图的列数 1，这里会错误地命中第 0 项（曾经的“只能选中第一个”）。
-        let bounds = (223.0, 134.0, 1057.0, 648.0);
-        let point = (410.0, 167.0, 410.5, 167.5);
-        assert_eq!(rect_items(point, 60, bounds, 0.0, 132.0, 8), vec![1]);
-        // 第二行第三列对应索引 10。
-        let lower = (544.0, 299.0, 544.5, 299.5);
-        assert_eq!(rect_items(lower, 60, bounds, 0.0, 132.0, 8), vec![10]);
-        // 详情视图仍是单列，行高 29：y=150 落在第 0 行。
-        let detail_point = (410.0, 150.0, 410.5, 150.5);
-        assert_eq!(rect_items(detail_point, 60, bounds, 0.0, 29.0, 1), vec![0]);
-    }
-
-    #[test]
-    fn grid_content_hit_separates_blank_area() {
-        // 大图标：图标中心、文件名命中，格子空白让给框选。
-        assert!(grid_content_hit_at(
-            ViewMode::LargeIcons, 120.0, 0.0, 0.0, 60.0, 38.0, false
-        ));
-        assert!(grid_content_hit_at(
-            ViewMode::LargeIcons, 120.0, 0.0, 0.0, 60.0, 94.0, false
-        ));
-        // 图标左侧空白、图标与名字之间、名字下方都不命中条目。
-        assert!(!grid_content_hit_at(
-            ViewMode::LargeIcons, 120.0, 0.0, 0.0, 3.0, 40.0, false
-        ));
-        assert!(!grid_content_hit_at(
-            ViewMode::LargeIcons, 120.0, 0.0, 0.0, 60.0, 78.0, false
-        ));
-        assert!(!grid_content_hit_at(
-            ViewMode::LargeIcons, 120.0, 0.0, 0.0, 60.0, 120.0, false
-        ));
-
-        // 中图标：图标中心命中，底部空白不命中。
-        assert!(grid_content_hit_at(
-            ViewMode::MediumIcons, 100.0, 0.0, 0.0, 50.0, 24.0, false
-        ));
-        assert!(!grid_content_hit_at(
-            ViewMode::MediumIcons, 100.0, 0.0, 0.0, 50.0, 100.0, false
-        ));
-    }
-
-    #[test]
-    fn virtual_volume_entry_is_not_drag_source() {
-        // 此电脑的卷条目：virtual_item=true，但 is_dir=true 且路径是真实存在的挂载点。
-        // 它必须是可点击条目，按下时又不能设框选锚点——否则 Release 写 SUPPRESS 会吞掉双击打开。
-        let vol = FsEntry::virtual_dir("root", PathBuf::from("/"), "本地磁盘");
-        assert!(vol.is_dir);
-        assert!(vol.path.exists());
-        assert!(!draggable_entry(&vol), "虚拟卷条目不可作为拖放/框选源");
-
-        let missing = FsEntry::virtual_dir(
-            "gone",
-            PathBuf::from("/nonexistent/filemgr-drag-test"),
-            "本地磁盘",
-        );
-        assert!(!draggable_entry(&missing), "失效路径不可作为拖放源");
-    }
-
-    #[test]
-    fn grid_rename_box_hit_covers_full_field() {
-        // 大图标改名框 y 80..128，比名字矩形高；框底仍是编辑，不该当空白取消。
-        assert!(grid_rename_box_hit(
-            ViewMode::LargeIcons, 120.0, 0.0, 0.0, 60.0, 90.0
-        ));
-        assert!(grid_rename_box_hit(
-            ViewMode::LargeIcons, 120.0, 0.0, 0.0, 60.0, 120.0
-        ));
-        assert!(!grid_rename_box_hit(
-            ViewMode::LargeIcons, 120.0, 0.0, 0.0, 60.0, 60.0
-        ));
-        // 中图标 y 52..96。
-        assert!(grid_rename_box_hit(
-            ViewMode::MediumIcons, 100.0, 0.0, 0.0, 50.0, 90.0
-        ));
-        assert!(!grid_rename_box_hit(
-            ViewMode::MediumIcons, 100.0, 0.0, 0.0, 50.0, 100.0
-        ));
-    }
-
-    #[test]
-    fn click_action_states() {
-        let _guard = state::UI_TEST_LOCK.lock().unwrap();
-        let _ = LAST_CLICK.take();
-        // 首次点击未选中项 → 选中
-        assert_eq!(classify_click(3, false), ClickAction::Select);
-        // 从「未选中 → 选中」的快双击第二下 → 打开
-        assert_eq!(classify_click(3, true), ClickAction::Open);
-        // 已选中项，隔很久再点 → 改名
-        LAST_CLICK.set(Some((
-            3,
-            Instant::now() - Duration::from_millis(6000),
-            true,
-        )));
-        assert_eq!(classify_click(3, true), ClickAction::Rename);
-        // 已选中项，双击窗口内的第二下仍是打开（改名任务会被取消）
-        LAST_CLICK.set(Some((3, Instant::now(), true)));
-        assert_eq!(classify_click(3, true), ClickAction::Open);
-        // 未选中项无论上次点击多久 → 仅选中
-        LAST_CLICK.set(Some((
-            3,
-            Instant::now() - Duration::from_millis(600),
-            false,
-        )));
-        assert_eq!(classify_click(3, false), ClickAction::Select);
-        // 点另一个未选中行 → 选中
-        assert_eq!(classify_click(4, false), ClickAction::Select);
-        // 点另一个已选中行 → 改名
-        assert_eq!(classify_click(5, true), ClickAction::Rename);
-    }
-
-    #[test]
-    fn grid_cell_draws_filename() {
-        use compose::foundation::Constraints;
-        use compose::layout::{DrawCmd, create_root_node, draw_tree, perform_layout};
-        use compose::material::{ColorScheme, MaterialTheme};
-        use compose::runtime::{Composition, Recomposer, advance_frame};
-
-        let _guard = state::UI_TEST_LOCK.lock().unwrap();
-        state::with_model(|m| {
-            let t = m.tab_mut();
-            t.entries = vec![FsEntry {
-                name: "Report.DOC".into(),
-                path: PathBuf::from("/tmp/Report.DOC"),
-                is_dir: false,
-                is_link: false,
-                hidden: false,
-                size: 1024,
-                mtime_ms: 0,
-                created_ms: 0,
-                owner: "u".into(),
-                permissions: "-rw-r--r--".into(),
-                ext: "doc".into(),
-                virtual_item: false,
-                virtual_type: None,
-                size_known: true,
-                glyph: None,
-            }];
-            t.view = vec![0];
-            t.view_mode = ViewMode::LargeIcons;
-            t.renaming = None;
-        });
-
-        let root = create_root_node(Alignment::TopStart);
-        let comp = Composition::new(root.clone());
-        comp.set_content(move || {
-            MaterialTheme(ColorScheme::light(), move || {
-                grid_cell(0, ViewMode::LargeIcons)
-            });
-        });
-        perform_layout(root.clone(), Constraints::tight(116.0, 132.0));
-        advance_frame(1.0 / 60.0);
-        Recomposer::recompose_pending();
-        perform_layout(root.clone(), Constraints::tight(116.0, 132.0));
-
-        let cmds = draw_tree(root);
-        assert!(
-            cmds.iter()
-                .any(|c| matches!(c, DrawCmd::Text { text, .. } if text == "Report.DOC")),
-            "网格单元格应绘制文件名，实际命令：{cmds:?}"
-        );
-    }
-
-    #[test]
-    fn drag_hint_follows_kind_and_target() {
-        let _guard = state::UI_TEST_LOCK.lock().unwrap();
-        ITEM_DRAG.with(|d| {
-            *d.borrow_mut() = Some(ItemDrag {
-                start: (0.0, 0.0),
-                last: (10.0, 10.0),
-                paths: Rc::new(vec![
-                    PathBuf::from("/tmp/a.txt"),
-                    PathBuf::from("/tmp/b.txt"),
-                ]),
-                kind: ClipKind::Cut,
-                glyph: Glyph::Folder,
-                active: true,
-            });
-        });
-        DROP_TARGET.with(|t| *t.borrow_mut() = Some(PathBuf::from("/tmp/dest")));
-        let hint = drag_hint_text().unwrap();
-        assert!(hint.contains('2'));
-        assert!(hint.contains("dest"));
-
-        DROP_TARGET.with(|t| *t.borrow_mut() = None);
-        let hint = drag_hint_text().unwrap();
-        assert!(hint.contains('2'));
-        assert!(!hint.contains("dest"));
-
-        ITEM_DRAG.with(|d| *d.borrow_mut() = None);
-        assert!(drag_hint_text().is_none());
-    }
-
-    #[test]
-    fn drag_overlay_draws_hint_after_manual_invalidation() {
-        use compose::foundation::Constraints;
-        use compose::layout::{DrawCmd, create_root_node, draw_tree, perform_layout};
-        use compose::runtime::{Composition, Recomposer, advance_frame};
-
-        let _guard = state::UI_TEST_LOCK.lock().unwrap();
-        let root = create_root_node(Alignment::TopStart);
-        let comp = Composition::new(root.clone());
-        comp.set_content(|| list_area());
-        perform_layout(root.clone(), Constraints::tight(300.0, 300.0));
-        advance_frame(1.0 / 60.0);
-        Recomposer::recompose_pending();
-        perform_layout(root.clone(), Constraints::tight(300.0, 300.0));
-
-        assert!(DRAG_OVERLAY.with(|o| o.borrow().is_some()));
-        ITEM_DRAG.with(|d| {
-            *d.borrow_mut() = Some(ItemDrag {
-                start: (0.0, 0.0),
-                last: (40.0, 40.0),
-                paths: Rc::new(vec![PathBuf::from("/tmp/a.txt")]),
-                kind: ClipKind::Cut,
-                glyph: Glyph::Folder,
-                active: true,
-            });
-        });
-        DROP_TARGET.with(|t| *t.borrow_mut() = None);
-        invalidate_drag_overlay();
-
-        let cmds = draw_tree(root.clone());
-        let expected = drag_hint_text().unwrap();
-        assert!(
-            cmds.iter().any(|c| matches!(
-                c,
-                DrawCmd::Text { text, .. } if text.as_str() == expected
-            )),
-            "覆盖层应绘制提示文本，实际命令：{cmds:?}"
-        );
-        ITEM_DRAG.with(|d| *d.borrow_mut() = None);
+        SCROLL.with(|s| s.set(999));
+        assert_eq!(grid_scroll_start(cols, visible, count), max_start);
+        // 滚到底时最后一项可见（最后一行贴底），没有更多文件。
+        assert!(max_start + visible >= count);
+        SCROLL.with(|s| s.set(0));
+        // 行列视图仍用 count - visible。
+        assert_eq!(scrollbar_range(state::ViewMode::Details, count, 20, 1), 43);
+        assert_eq!(scrollbar_range(state::ViewMode::List, count, 20, 1), 43);
     }
 }
