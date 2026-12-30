@@ -210,6 +210,169 @@ fn exec_args(template: &str, paths: &[PathBuf]) -> io::Result<Vec<String>> {
     Ok(args)
 }
 
+/// 桌面应用启动描述：由 `.desktop` 的 `[Desktop Entry]` 解析而来。
+#[derive(Debug, PartialEq, Eq)]
+struct DesktopLaunch {
+    args: Vec<String>,
+    workdir: Option<PathBuf>,
+    terminal: bool,
+}
+
+/// 展开 `.desktop` 的 `Exec` 模板为命令行：双击启动应用时没有文件参数，
+/// 因此丢弃 `%f/%F/%u/%U/%i/%c/%k` 等字段码，`%%` 还原为字面 `%`。
+fn desktop_exec_args(template: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in split_exec(template) {
+        let mut s = String::new();
+        let mut chars = token.chars();
+        while let Some(c) = chars.next() {
+            if c == '%' {
+                match chars.next() {
+                    Some('%') => s.push('%'),
+                    Some(_) => {} // freedesktop 字段码，无文件上下文时丢弃
+                    None => s.push('%'),
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        if !s.is_empty() {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// 只读 `.desktop` 主段的 Exec / Path / Terminal，供双击启动应用。
+fn parse_desktop_launch(path: &Path) -> Option<DesktopLaunch> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut in_main = false;
+    let mut exec: Option<String> = None;
+    let mut workdir: Option<String> = None;
+    let mut terminal = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_main = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("Exec=") {
+            if exec.is_none() {
+                exec = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("Path=") {
+            if workdir.is_none() {
+                workdir = Some(v.to_string());
+            }
+        } else if line == "Terminal=true" {
+            terminal = true;
+        }
+    }
+    let args = desktop_exec_args(exec?.as_str());
+    if args.is_empty() {
+        return None;
+    }
+    let workdir = workdir.map(|d| {
+        let d = Path::new(&d);
+        if d.is_absolute() {
+            d.to_path_buf()
+        } else {
+            path.parent().unwrap_or_else(|| Path::new(".")).join(d)
+        }
+    });
+    Some(DesktopLaunch { args, workdir, terminal })
+}
+
+/// 双击桌面应用时直接运行它，而不是交给 `xdg-open` / `explorer.exe` 当文档打开。
+/// 返回 `None` 表示不是可运行的应用，调用方回退到系统默认打开。
+///
+/// - Linux：`.desktop` 解析 `[Desktop Entry]` 的 Exec/Path/Terminal；
+///   `.AppImage` 与带执行权限的普通文件（二进制/脚本）直接执行，缺执行位时补上。
+/// - Windows：`.exe/.com` 直接执行；`.lnk/.bat/.cmd` 交给 explorer 按定义
+///   （含参数、工作目录）运行目标。
+pub(crate) fn launch_desktop_app(path: &Path) -> Option<io::Result<()>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    #[cfg(windows)]
+    {
+        match ext.as_str() {
+            // 快捷方式与批处理由 Shell 按定义（含参数、工作目录）运行。
+            "lnk" | "bat" | "cmd" => {
+                return Some(Command::new("explorer.exe").arg(path).spawn().map(|_| ()));
+            }
+            "exe" | "com" => {
+                return Some(Command::new(path).spawn().map(|_| ()));
+            }
+            _ => {}
+        }
+    }
+    #[cfg(unix)]
+    {
+        if ext == "desktop" {
+            return Some(launch_desktop_entry(path));
+        }
+        if ext == "appimage" {
+            return Some(launch_executable(path));
+        }
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = std::fs::metadata(path) {
+            if md.is_file() && md.permissions().mode() & 0o111 != 0 {
+                return Some(launch_executable(path));
+            }
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    let _ = ext;
+    None
+}
+
+#[cfg(unix)]
+fn launch_desktop_entry(path: &Path) -> io::Result<()> {
+    let launch = parse_desktop_launch(path).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "desktop 文件缺少可执行的 Exec")
+    })?;
+    let mut cmd = Command::new(&launch.args[0]);
+    cmd.args(&launch.args[1..]);
+    if let Some(dir) = &launch.workdir {
+        cmd.current_dir(dir);
+    }
+    if launch.terminal {
+        for term in ["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm"] {
+            if which(term).is_some() {
+                let mut tcmd = Command::new(term);
+                tcmd.arg("-e").args(&launch.args);
+                if let Some(dir) = &launch.workdir {
+                    tcmd.current_dir(dir);
+                }
+                return tcmd.spawn().map(|_| ());
+            }
+        }
+    }
+    cmd.spawn().map(|_| ())
+}
+
+#[cfg(unix)]
+fn launch_executable(path: &Path) -> io::Result<()> {
+    match Command::new(path).spawn() {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // 从其它文件系统拷来的 AppImage 可能丢了执行位，补上再试一次。
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path)?.permissions();
+            perms.set_mode(perms.mode() | 0o111);
+            std::fs::set_permissions(path, perms)?;
+            Command::new(path).spawn().map(|_| ())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// 支持单/双引号与反斜杠转义的轻量 Exec 分词器。
 fn split_exec(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -294,7 +457,7 @@ fn which(name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn desktop_dirs() -> Vec<PathBuf> {
+pub(crate) fn desktop_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join(".local/share/applications"));
@@ -543,6 +706,39 @@ mod tests {
         assert_eq!(args.len(), 3);
         assert_eq!(args[1], "a.txt");
         assert_eq!(args[2], "b.txt");
+    }
+
+    #[test]
+    fn desktop_exec_args_drops_field_codes_and_keeps_quotes() {
+        assert_eq!(
+            desktop_exec_args("flameshot gui %f --delay 100"),
+            vec!["flameshot", "gui", "--delay", "100"],
+        );
+        assert_eq!(
+            desktop_exec_args("\"/opt/My App/run\" --icon=%i %%literal %U"),
+            vec!["/opt/My App/run", "--icon=", "%literal"],
+        );
+        assert!(desktop_exec_args("   ").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_desktop_launch_reads_exec_path_and_terminal() {
+        let dir = std::env::temp_dir().join(format!("filemgr-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.desktop");
+        std::fs::write(
+            &file,
+            "[Desktop Entry]\nName=App\nExec=/opt/app/bin/app --flag %u\nPath=sub\nTerminal=true\n\
+             [Desktop Action other]\nExec=other --action\n",
+        )
+        .unwrap();
+        let launch = parse_desktop_launch(&file).unwrap();
+        assert_eq!(launch.args, vec!["/opt/app/bin/app", "--flag"]);
+        assert_eq!(launch.workdir, Some(dir.join("sub")));
+        assert!(launch.terminal);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

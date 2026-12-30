@@ -64,6 +64,8 @@ pub enum Intent {
     Reveal(Option<PathBuf>),
     /// 把路径文本写进系统剪贴板（不带 = 当前目录）。
     CopyPath(Option<PathBuf>),
+    /// 把选中项的完整路径（含文件名）写进剪贴板，多项每行一个。
+    CopyPaths(Vec<PathBuf>),
     /// 把任意文本写进系统剪贴板（校验和结果等）。
     CopyText(String),
     Back,
@@ -113,6 +115,8 @@ pub enum Intent {
         row: usize,
         ctrl: bool,
         shift: bool,
+        /// 400ms 内对同一行的第二次点击（双击打开），此时不触发「再次点击进改名」。
+        double: bool,
     },
     /// 只选中这一项（右键菜单前的常规预处理）。
     SelectPath(PathBuf),

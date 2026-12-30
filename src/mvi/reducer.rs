@@ -85,6 +85,21 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
             fx.push(Effect::WriteClipboard(text));
             fx
         }
+        Intent::CopyPaths(paths) => {
+            // 每项都是完整路径（含文件名），多项按行分隔，与 Windows 资源管理器一致。
+            let text = if paths.is_empty() {
+                m.tab().path.to_string_lossy().into_owned()
+            } else {
+                paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let mut fx = toast(m, "已复制路径".into());
+            fx.push(Effect::WriteClipboard(text));
+            fx
+        }
         Intent::CopyText(text) => {
             let mut fx = toast(m, t("已复制"));
             fx.push(Effect::WriteClipboard(text));
@@ -135,7 +150,7 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
         Intent::SetTheme(id) => vec![Effect::SetTheme(id)],
         Intent::SetLiquidGlass(on) => vec![Effect::SetLiquidGlass(on)],
         Intent::SetLanguage(lang) => vec![Effect::SetLanguage(lang)],
-        Intent::ClickRow { row, ctrl, shift } => click_row(m, row, ctrl, shift),
+        Intent::ClickRow { row, ctrl, shift, double } => click_row(m, row, ctrl, shift, double),
         Intent::SelectPath(p) => select_only(m, p),
         Intent::FocusPath(p) => {
             m.tab_mut().focus = Some(p);
@@ -162,7 +177,8 @@ pub fn reduce(m: &mut Model, intent: Intent) -> Vec<Effect> {
             extend,
             page,
         } => move_focus(m, delta, extend, page),
-        Intent::JumpFocus(i) => click_row(m, i, false, false),
+        // 键盘跳转焦点复用选中逻辑，但不该像「再次单击」那样触发改名。
+        Intent::JumpFocus(i) => click_row(m, i, false, false, true),
         Intent::TypeAhead(ch) => type_ahead(m, ch),
         Intent::BeginRename(row) => begin_rename(m, row),
         Intent::RenameFocused => {
@@ -955,10 +971,15 @@ fn toggle_hidden(m: &mut Model) -> Vec<Effect> {
 
 // ══════════════════════════════ 选择与焦点 ══════════════════════════════
 
-fn click_row(m: &mut Model, i: usize, ctrl: bool, shift: bool) -> Vec<Effect> {
+fn click_row(m: &mut Model, i: usize, ctrl: bool, shift: bool, double: bool) -> Vec<Effect> {
     let Some(entry) = m.tab().row(i).cloned() else {
         return Vec::new();
     };
+    // 对齐资源管理器：单击已单独选中的项（非双击、无 ctrl/shift）直接进入改名。
+    // 双击（400ms 内同列）由 UI 层再发 `Intent::Open`，此时不能进改名，否则改名框会盖住打开。
+    let repeat_selected = !ctrl && !shift && !double
+        && m.tab().selected.len() == 1
+        && m.tab().selected.contains(&entry.path);
     let count = m.tab().row_count();
     let tab = m.tab_mut();
     if shift {
@@ -984,6 +1005,9 @@ fn click_row(m: &mut Model, i: usize, ctrl: bool, shift: bool) -> Vec<Effect> {
     }
     tab.focus = Some(entry.path);
     touch(m);
+    if repeat_selected {
+        return begin_rename(m, i);
+    }
     Vec::new()
 }
 
@@ -1940,6 +1964,62 @@ mod tests {
     }
 
     #[test]
+    fn repeat_click_on_selected_item_begins_rename() {
+        let mut m = empty_model();
+        let tab = m.tab_mut();
+        tab.entries.push(file_entry("a.txt", PathBuf::from("/tmp/dir/a.txt")));
+        tab.entries.push(file_entry("b.txt", PathBuf::from("/tmp/dir/b.txt")));
+        tab.view = vec![0, 1];
+
+        let click = |double: bool| Intent::ClickRow {
+            row: 0,
+            ctrl: false,
+            shift: false,
+            double,
+        };
+        // 首次单击只选中，不改名。
+        let fx = reduce(&mut m, click(false));
+        assert_eq!(m.tab().renaming, None);
+        assert!(fx.is_empty());
+        // 再次单击已单独选中的项：进入改名。
+        let fx = reduce(&mut m, click(false));
+        assert_eq!(m.tab().renaming, Some(PathBuf::from("/tmp/dir/a.txt")));
+        assert!(fx.iter().any(|e| matches!(e, Effect::SetRenameText(_))));
+        assert!(fx.iter().any(|e| matches!(e, Effect::FocusField(Field::Rename))));
+    }
+
+    #[test]
+    fn double_or_modified_click_does_not_begin_rename() {
+        let mut m = empty_model();
+        let tab = m.tab_mut();
+        tab.entries.push(file_entry("a.txt", PathBuf::from("/tmp/dir/a.txt")));
+        tab.entries.push(file_entry("b.txt", PathBuf::from("/tmp/dir/b.txt")));
+        tab.view = vec![0, 1];
+        reduce(&mut m, Intent::ClickRow { row: 0, ctrl: false, shift: false, double: false });
+        // 双击（400ms 内同列）打开，不进改名。
+        reduce(&mut m, Intent::ClickRow { row: 0, ctrl: false, shift: false, double: true });
+        assert_eq!(m.tab().renaming, None);
+        // Ctrl / Shift 点击也不进改名。
+        reduce(&mut m, Intent::ClickRow { row: 0, ctrl: true, shift: false, double: false });
+        assert_eq!(m.tab().renaming, None);
+        reduce(&mut m, Intent::ClickRow { row: 0, ctrl: false, shift: true, double: false });
+        assert_eq!(m.tab().renaming, None);
+    }
+
+    #[test]
+    fn multi_selection_click_does_not_begin_rename() {
+        let mut m = empty_model();
+        let tab = m.tab_mut();
+        tab.entries.push(file_entry("a.txt", PathBuf::from("/tmp/dir/a.txt")));
+        tab.entries.push(file_entry("b.txt", PathBuf::from("/tmp/dir/b.txt")));
+        tab.view = vec![0, 1];
+        tab.selected.insert(PathBuf::from("/tmp/dir/a.txt"));
+        tab.selected.insert(PathBuf::from("/tmp/dir/b.txt"));
+        reduce(&mut m, Intent::ClickRow { row: 0, ctrl: false, shift: false, double: false });
+        assert_eq!(m.tab().renaming, None);
+    }
+
+    #[test]
     fn validate_rename_name_rejects_unsafe_names() {
         let from = Path::new("/tmp/dir/a.txt");
         let entries = vec![
@@ -2078,6 +2158,7 @@ mod tests {
                 row: 0,
                 ctrl: false,
                 shift: false,
+                double: false,
             },
         );
         assert!(!m.focus_scroll);
@@ -2794,5 +2875,18 @@ mod tests {
         reduce(&mut m, Intent::CloseHash);
         assert!(m.hashes.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_paths_writes_full_file_paths() {
+        let mut m = empty_model();
+        let a = PathBuf::from("/home/itfront/a.txt");
+        let b = PathBuf::from("/home/itfront/b.png");
+        let fx = reduce(&mut m, Intent::CopyPaths(vec![a.clone(), b.clone()]));
+        let text = fx.iter().find_map(|e| match e {
+            Effect::WriteClipboard(s) => Some(s.as_str()),
+            _ => None,
+        });
+        assert_eq!(text, Some("/home/itfront/a.txt\n/home/itfront/b.png"));
     }
 }

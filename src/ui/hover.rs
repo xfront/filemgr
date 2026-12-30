@@ -15,8 +15,8 @@ pub enum HoverTarget {
     None,
     /// 滚动条：0=列表，1=侧栏，2=预览。
     Scrollbar(u8),
-    /// 命令栏按钮序号。
-    Command(usize),
+    /// 地址栏导航按钮：0=后退，1=前进，2=向上，3=刷新，4=主页，5=此电脑。
+    NavButton(u8),
     /// 侧栏树可见行序号（已减滚动偏移）。
     TreeRow(usize),
     /// 详情表头列：0=名称，1=修改日期，2=类型，3=大小。
@@ -79,8 +79,11 @@ pub fn hit(x: f32, y: f32) -> HoverTarget {
             return HoverTarget::Scrollbar(2);
         }
     }
-    if let Some(idx) = shell::command_hit(x, y, vw) {
-        return HoverTarget::Command(idx);
+    // 命令栏按钮的悬停由框架 `Modifier.hoverable` 自登记，不在此坐标表判定。
+    // 地址栏导航按钮行：y ∈ [TITLE_H, +ADDR_H]，x ∈ [6, 186]（含主页/此电脑跳转）。
+    let addr_y = 40.0;
+    if y >= addr_y && y < addr_y + 40.0 && x >= 6.0 && x < 186.0 {
+        return HoverTarget::NavButton(((x - 6.0) / 30.0) as u8);
     }
     if let Some(row) = shell::sidebar_row_hit(x, y, list_left, side_y, side_h) {
         return HoverTarget::TreeRow(row);

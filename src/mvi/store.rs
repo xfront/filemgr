@@ -84,6 +84,10 @@ pub fn pump() {
     state::sync_preview();
     // 后台图标解码完成会翻转 image_cache 纹理：补一次重组让列表用上真实图标。
     state::sync_icon_epoch();
+    // 动图切帧上传了新纹理：补一次重组让预览用上新 image_id。
+    if crate::ui::image::tick_animation() {
+        state::bump();
+    }
     dispatch(Intent::FrameTick);
 }
 
@@ -317,7 +321,9 @@ fn run(effect: Effect) {
             app.minimizeWindow(id);
         }),
         Effect::SetMaximized(_) => postAppAction(|app, id| {
-            app.toggleMaximizeWindow(id);
+            // 把系统回报的真实最大化状态转成回执 Intent，最大化按钮据此切换图标。
+            let next = app.toggleMaximizeWindow(id);
+            dispatch(Intent::WindowMaximized(next));
         }),
         Effect::Close => postAppAction(|app, id| {
             app.closeWindow(id);

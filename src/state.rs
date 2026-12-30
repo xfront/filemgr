@@ -654,6 +654,7 @@ pub fn save_default_open_with(ext: &str, app_id: &str) {
         return;
     }
     config_set(&key, app_id);
+    crate::fs::shell_icon::invalidate_cache();
 }
 
 /// 应用里能被键盘入口打开的文本框。

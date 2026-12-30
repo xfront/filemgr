@@ -1,5 +1,6 @@
 //! UI 层：全部基于同级 rustmp 的 Material3 + DrawCmd + registerHit 实现。
 
+pub mod devicon;
 pub mod dialogs;
 pub mod widgets;
 pub mod focus;
@@ -10,6 +11,7 @@ pub mod input;
 pub mod list;
 pub mod menu;
 pub mod preview;
+pub mod rename_field;
 pub mod shell;
 pub mod theme;
 

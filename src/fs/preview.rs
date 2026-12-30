@@ -47,7 +47,9 @@ struct ImageProvider;
 struct ArchiveProvider;
 struct DependencyProvider;
 
-const IMAGE_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif"];
+const IMAGE_EXTS: [&str; 11] = [
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg", "svgz",
+];
 
 fn lower_ext(path: &Path) -> String {
     path.extension()

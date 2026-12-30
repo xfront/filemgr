@@ -54,15 +54,12 @@ impl Default for ShellComponent {
     }
 }
 
-/// 标题栏里可拖动/双击的空白区：排除导航键、标签页、窗口按钮。
+/// 标题栏里可拖动/双击的空白区：排除标签页与窗口按钮（导航键已归位到地址栏）。
 fn titlebar_background(x: f32, y: f32, w: f32) -> bool {
     if y >= 40.0 || x >= w - 144.0 {
         return false;
     }
-    if x < 106.0 {
-        return x >= 96.0;
-    }
-    let tabs_end = 106.0 + state::tab_count() as f32 * 200.0 + 56.0;
+    let tabs_end = 8.0 + state::tab_count() as f32 * 200.0 + 56.0;
     x >= tabs_end
 }
 
@@ -280,9 +277,9 @@ impl WindowEventComponent for ShellComponent {
         state::set_mods(ctrl, shift);
         if matches!(button, ComponentButton::Primary) {
             let (vw, vh) = state::viewport();
-            // 地址栏编辑态：点地址栏以外放弃编辑（地址栏 y∈[86,126]，x 到搜索框右缘）。
+            // 地址栏编辑态：点地址栏以外放弃编辑（地址栏 y∈[40,80]，x 到搜索框右缘）。
             if state::address_edit() {
-                let addr_y = 40.0 + 46.0;
+                let addr_y = 40.0;
                 let in_addr = y >= addr_y && y < addr_y + 40.0 && x >= 0.0 && x <= vw;
                 if !in_addr {
                     crate::mvi::dispatch(crate::mvi::Intent::EndAddress {

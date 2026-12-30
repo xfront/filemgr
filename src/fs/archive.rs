@@ -451,13 +451,89 @@ impl CompressionAction for PureCompressor {
     }
 }
 
+/// 校验 `off` 处是一个合法的 SquashFS v4 superblock。
+fn valid_squashfs_at(f: &mut BufReader<std::fs::File>, off: u64, len: u64) -> bool {
+    if off.saturating_add(96) > len || f.seek(SeekFrom::Start(off)).is_err() {
+        return false;
+    }
+    let mut sb = [0u8; 96];
+    if f.read_exact(&mut sb).is_err() || &sb[..4] != b"hsqs" {
+        return false;
+    }
+    let u16le = |i: usize| u16::from_le_bytes([sb[i], sb[i + 1]]);
+    let u32le = |i: usize| u32::from_le_bytes([sb[i], sb[i + 1], sb[i + 2], sb[i + 3]]);
+    let u64le = |i: usize| u64::from_le_bytes([
+        sb[i], sb[i + 1], sb[i + 2], sb[i + 3], sb[i + 4], sb[i + 5], sb[i + 6], sb[i + 7],
+    ]);
+    let block_size = u32le(12);
+    let major = u16le(28);
+    let bytes_used = u64le(40);
+    major == 4
+        && (4096..=(1 << 20)).contains(&block_size)
+        && block_size.is_power_of_two()
+        && bytes_used > 0
+        && off.saturating_add(bytes_used) <= len
+}
+
+/// 定位 type-2 AppImage 内嵌 SquashFS 的偏移。
+///
+/// 不直接信任 `appimage-rs` 的 `offset()`：它按 `max(sht_end, last_section_end)` 算 ELF 大小，
+/// 且把 `SHT_NOBITS`（不占文件空间的 `.bss` 类段）也计入，某些链接器产出的 runtime
+/// 会因此把偏移推到 SquashFS 之后（如 Rebased.AppImage），导致 `hsqs` magic 校验失败。
+/// 标准 type-2 AppImage 的 SquashFS 紧跟在 ELF section header 表末尾 `sht_end`，
+/// 先按 ELF64/ELF32 头算出该值并校验 superblock，失败再退回库给的偏移。
+fn squashfs_offset(path: &Path, fallback: u64) -> Result<u64, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut f = BufReader::new(file);
+    let mut ehdr = [0u8; 64];
+    f.read_exact(&mut ehdr).map_err(|e| e.to_string())?;
+    if &ehdr[..4] != b"\x7fELF" {
+        return Err("不是 ELF AppImage".into());
+    }
+    let le = ehdr[5] == 1;
+    let u16at = |b: &[u8]| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
+    let u32at = |b: &[u8]| if le {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    } else {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    };
+    let u64at = |b: &[u8]| if le {
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    } else {
+        u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    };
+    let sht_end = if ehdr[4] == 2 {
+        let shoff = u64at(&ehdr[0x28..0x30]);
+        let shentsize = u16at(&ehdr[0x3a..0x3c]) as u64;
+        let shnum = u16at(&ehdr[0x3c..0x3e]) as u64;
+        shoff.saturating_add(shentsize.saturating_mul(shnum))
+    } else {
+        let shoff = u32at(&ehdr[0x20..0x24]) as u64;
+        let shentsize = u16at(&ehdr[0x2e..0x30]) as u64;
+        let shnum = u16at(&ehdr[0x30..0x32]) as u64;
+        shoff.saturating_add(shentsize.saturating_mul(shnum))
+    };
+    for cand in [sht_end, fallback] {
+        if valid_squashfs_at(&mut f, cand, len) {
+            return Ok(cand);
+        }
+    }
+    Err("AppImage 中未找到合法的 SquashFS".into())
+}
+
+/// 以修正后的偏移打开 AppImage 内嵌 SquashFS，供目录树预览与包内图标提取共用。
+pub(crate) fn open_appimage_squashfs(path: &Path) -> Result<FilesystemReader<'static>, String> {
+    let fallback = appimage::AppImage::open(path).ok().map(|a| a.offset()).unwrap_or(0);
+    let offset = squashfs_offset(path, fallback)?;
+    let reader = BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
+    FilesystemReader::from_reader_with_offset_and_kind(reader, offset, Kind::new_v4(&PURE))
+        .map_err(|e| e.to_string())
+}
+
 /// AppImage 目录树：ELF runtime 后紧跟 SquashFS，从节点列表直接生成预览树。
 fn read_appimage(path: &Path, cancel: &CancelToken) -> Result<(Vec<ArchiveNode>, usize, bool), String> {
-    let app = appimage::AppImage::open(path).map_err(|e| e.to_string())?;
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let reader = BufReader::new(file);
-    let fs = FilesystemReader::from_reader_with_offset_and_kind(reader, app.offset(), Kind::new_v4(&PURE))
-        .map_err(|e| e.to_string())?;
+    let fs = open_appimage_squashfs(path)?;
 
     let mut nodes = Vec::new();
     let mut count = 0usize;
@@ -1006,5 +1082,20 @@ mod tests {
         assert_eq!(nodes[0].children[0].size, 5);
         assert_eq!(nodes[1].name, "readme.txt");
         assert_eq!(nodes[1].size, 3);
+    }
+
+    #[test]
+    fn appimage_with_nobits_section_finds_squashfs() {
+        // 回归：ELF 含 SHT_NOBITS 段时，appimage-rs 的 offset() 会越过 SquashFS；
+        // 存在 /opt/Rebased.AppImage 时验证 squashfs_offset 能修正偏移并解出目录树。
+        let path = std::path::Path::new("/opt/Rebased.AppImage");
+        if !path.exists() {
+            return;
+        }
+        let app = appimage::AppImage::open(path).unwrap();
+        let offset = squashfs_offset(path, app.offset()).unwrap();
+        assert_ne!(offset, app.offset(), "应修正 appimage-rs 越过的偏移");
+        let (nodes, count, _) = read_appimage(path, &CancelToken::new()).unwrap();
+        assert!(count > 0 && !nodes.is_empty(), "应解出 SquashFS 目录树");
     }
 }

@@ -182,6 +182,45 @@ pub fn open_toolbar(kind: ToolbarMenu, x: f32, y: f32) {
 
 const ITEM_H: f32 = 30.0;
 const MENU_W: f32 = 248.0;
+const EDGE: f32 = 4.0;
+
+/// 菜单总高度：每个分组的项高 + 分隔留白，至少一项高。
+fn menu_height(sections: &[Vec<MItem>]) -> f32 {
+    sections.iter().map(|s| s.len() as f32 * ITEM_H + 8.0).sum::<f32>().max(ITEM_H)
+}
+
+/// 把菜单左上角夹进视口：下方放不下就以指针为底边向上翻转，仍未容下再贴底；
+/// 左右夹到窗口内。返回的颜色/绘制与命中都使用该位置，保证菜单项全部可见可点。
+fn clamp_menu_pos(x: f32, y: f32, sections: &[Vec<MItem>], vw: f32, vh: f32) -> (f32, f32) {
+    let h = menu_height(sections);
+    let max_y = (vh - h - EDGE).max(EDGE);
+    let py = if y + h > vh - EDGE {
+        let flipped = y - h;
+        if flipped >= EDGE { flipped } else { max_y }
+    } else {
+        y
+    };
+    let px = x.clamp(EDGE, (vw - MENU_W - EDGE).max(EDGE));
+    (px, py.clamp(EDGE, max_y))
+}
+
+/// 子菜单位置：优先在父菜单右侧展开，右侧空间不足则翻到左侧；垂直方向同样防裁切。
+fn clamp_submenu_pos(
+    parent: (f32, f32),
+    item_y: f32,
+    sections: &[Vec<MItem>],
+    vw: f32,
+    vh: f32,
+) -> (f32, f32) {
+    let right = parent.0 + MENU_W - 12.0;
+    let sx = if right + MENU_W <= vw - EDGE {
+        right
+    } else {
+        parent.0 - MENU_W + 12.0
+    };
+    let (_, sy) = clamp_menu_pos(sx, item_y, sections, vw, vh);
+    (sx.clamp(EDGE, (vw - MENU_W - EDGE).max(EDGE)), sy)
+}
 
 fn act(action: MenuAction) {
     let intent = match action {
@@ -213,7 +252,7 @@ fn act(action: MenuAction) {
         MenuAction::Refresh => Intent::Refresh,
         MenuAction::ComputeSize => Intent::ComputeSize(Vec::new()),
         MenuAction::Hash(kind) => Intent::ComputeHash { paths: Vec::new(), kind },
-        MenuAction::CopyPath => Intent::CopyPath(None),
+        MenuAction::CopyPath => Intent::CopyPaths(state::selected_paths()),
         MenuAction::Reveal => Intent::Reveal(None),
         MenuAction::Terminal => Intent::OpenTerminal(None),
         MenuAction::Undo => Intent::Undo,
@@ -245,6 +284,7 @@ fn act(action: MenuAction) {
 }
 
 pub fn open_at(pos: (f32, f32), sections: Vec<Vec<MItem>>) {
+    let pos = clamp_menu_pos(pos.0, pos.1, &sections, state::viewport().0, state::viewport().1);
     dispatch(Intent::OpenMenu { pos, sections });
 }
 
@@ -259,16 +299,13 @@ pub fn hit_test(x: f32, y: f32) -> bool {
     if !m.open {
         return false;
     }
-    let height = |sections: &Vec<Vec<MItem>>| -> f32 {
-        sections.iter().map(|s| s.len() as f32 * ITEM_H + 8.0).sum::<f32>().max(ITEM_H)
-    };
     let (mx, my) = m.pos;
-    if x >= mx && x <= mx + MENU_W && y >= my && y <= my + height(&m.sections) {
+    if x >= mx && x <= mx + MENU_W && y >= my && y <= my + menu_height(&m.sections) {
         return true;
     }
     if m.sub_open {
         let (sx, sy) = m.sub_pos;
-        if x >= sx && x <= sx + MENU_W && y >= sy && y <= sy + height(&m.sub_sections) {
+        if x >= sx && x <= sx + MENU_W && y >= sy && y <= sy + menu_height(&m.sub_sections) {
             return true;
         }
     }
@@ -351,7 +388,8 @@ pub fn open_context_at(target: ContextTarget) {
 
 fn panel(sections: Vec<Vec<MItem>>, mx: f32, my: f32) {
     let c = currentColorScheme();
-    let height = sections.iter().map(|s| s.len() as f32 * ITEM_H + 8.0).sum::<f32>().max(ITEM_H);
+    let (vw, vh) = state::viewport();
+    let height = menu_height(&sections);
     widgets::rrect(mx, my, MENU_W, height, 8.0, c.surfaceContainer);
     let mut y = my;
     for section in sections {
@@ -375,17 +413,16 @@ fn panel(sections: Vec<Vec<MItem>>, mx: f32, my: f32) {
             }
             if !item.children.is_empty() {
                 let next = item.children.clone();
-                let sx = mx + MENU_W - 12.0;
-                let iy = y;
+                let (sx, sy) = clamp_submenu_pos((mx, my), y, &next, vw, vh);
                 let open = move || {
                     let next = next.clone();
                     let changed = state::with_model(|m| {
                         let same = m.menu.sub_open
-                            && m.menu.sub_pos == (sx, iy)
+                            && m.menu.sub_pos == (sx, sy)
                             && m.menu.sub_sections == next;
                         if !same {
                             m.menu.sub_open = true;
-                            m.menu.sub_pos = (sx, iy);
+                            m.menu.sub_pos = (sx, sy);
                             m.menu.sub_sections = next;
                         }
                         !same
@@ -461,5 +498,36 @@ mod tests {
         let sections = state::menu_snapshot().sections;
         assert!(sections.iter().flatten().any(|i| i.action == MenuAction::EmptyTrash));
         crate::mvi::dispatch(Intent::CloseMenu);
+    }
+
+    #[test]
+    fn menu_clamps_into_viewport_and_flips_upward() {
+        let sections = vec![vec![
+            MItem::new("打开", MenuAction::Open),
+            MItem::new("重命名", MenuAction::Rename),
+        ]];
+        let h = menu_height(&sections); // 2*30 + 8 = 68
+        let (vw, vh) = (1000.0, 720.0);
+        // 指针靠近底部：向上翻转，底边不越过窗口。
+        let (x, y) = clamp_menu_pos(600.0, 700.0, &sections, vw, vh);
+        assert_eq!(x, 600.0);
+        assert!(y + h <= vh - EDGE, "菜单应完整落在窗口内");
+        assert_eq!(y, 700.0 - h);
+        // 指针靠右：水平夹进窗口。
+        let (x, _) = clamp_menu_pos(990.0, 100.0, &sections, vw, vh);
+        assert_eq!(x, vw - MENU_W - EDGE);
+        // 空间足够时保持原位。
+        assert_eq!(clamp_menu_pos(300.0, 100.0, &sections, vw, vh), (300.0, 100.0));
+    }
+
+    #[test]
+    fn submenu_flips_to_left_near_right_edge() {
+        let sub = vec![vec![MItem::new("MD5", MenuAction::Hash(crate::fs::hash::HashKind::Md5))]];
+        let (vw, vh) = (1000.0, 720.0);
+        let parent = (vw - MENU_W - EDGE, 100.0);
+        let (sx, sy) = clamp_submenu_pos(parent, 130.0, &sub, vw, vh);
+        assert!(sx + MENU_W <= vw - EDGE, "子菜单应完整落在窗口内");
+        assert!(sx < parent.0, "右侧不足时翻到父菜单左侧");
+        assert_eq!(sy, 130.0);
     }
 }

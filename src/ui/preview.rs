@@ -641,7 +641,7 @@ pub fn quick_look() {
     widgets::rrect(x, y, w, h, 12.0, c.surfaceContainerLowest);
     let is_image = matches!(
         path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico" | "webp"
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico" | "webp" | "tif" | "tiff" | "svg" | "svgz"
     );
     if !(is_image && super::image::draw_fit(&path, x + 24.0, y + 52.0, w - 48.0, h - 108.0)) {
         widgets::text(&path.to_string_lossy(), x + 24.0, y + 22.0, 16.0, c.onSurface);

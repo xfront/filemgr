@@ -781,8 +781,12 @@ pub fn space_of(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
-/// 打开文件/目录（交给系统默认程序）。compose-rs 没有 shell 集成，这里直接调用平台命令。
+/// 打开文件/目录：桌面应用（`.desktop` / `.AppImage` / `.lnk` / 可执行文件）直接运行，
+/// 其余交给系统默认程序。compose-rs 没有 shell 集成，这里直接调用平台命令。
 pub fn open_in_os(path: &Path) -> std::io::Result<()> {
+    if let Some(result) = super::open_with::launch_desktop_app(path) {
+        return result;
+    }
     #[cfg(windows)]
     {
         let p = path.to_string_lossy().into_owned();

@@ -637,6 +637,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1210,7 +1216,6 @@ dependencies = [
  "sevenz-rust",
  "sha2 0.11.3",
  "tar",
- "valo",
  "windows-sys 0.101.0",
  "winres",
  "zip",
@@ -1539,6 +1544,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "gio"
 version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1847,10 +1862,25 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -3402,9 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "rustmp"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb095de75c062d1e7e7435b2205dc13bc50affc48a436bd4f4c5ff0dd6d2290e"
+version = "0.2.0"
 dependencies = [
  "rustmp-animation",
  "rustmp-desktop",
@@ -3419,9 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "rustmp-animation"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc47dd2951ca9d025fbc099ce1032e63409ab04963a4e9d9b0e96d8c7c302bd5"
+version = "0.2.0"
 dependencies = [
  "rustmp-foundation",
  "rustmp-runtime",
@@ -3429,9 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "rustmp-desktop"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05deaf553f536e7292f314377b43defae954f5cfe11f72dd9a2e7b2f6902bb6b"
+version = "0.2.0"
 dependencies = [
  "ksni",
  "log",
@@ -3445,9 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "rustmp-extra"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62e8dfc8859b55f473264ef16fdc4420b82be600a1a58cdff388c7efabdabb72"
+version = "0.2.0"
 dependencies = [
  "rustmp-animation",
  "rustmp-foundation",
@@ -3459,18 +3481,14 @@ dependencies = [
 
 [[package]]
 name = "rustmp-foundation"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb9eda66509c6a2541a4ef22862b4aa773df7c67557710f39da1e4c79a109931"
+version = "0.2.0"
 dependencies = [
  "rustmp-runtime",
 ]
 
 [[package]]
 name = "rustmp-macros"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79ac05c20ff40fb80782f7eef2fbe59fb3f11af9443d949a3e1dd57c877f5b8b"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3479,9 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "rustmp-material3"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "704b4b246b697f9a1296da35a200c2d1cbac16decfb42fb249c9e316fcffd67e"
+version = "0.2.0"
 dependencies = [
  "rustmp-animation",
  "rustmp-foundation",
@@ -3492,9 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "rustmp-platform"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c7c572c1d20f0e4ebfd06d86562535373785558be6b48d46cb38531982fb3f9"
+version = "0.2.0"
 dependencies = [
  "android-activity",
  "arboard",
@@ -3513,18 +3527,14 @@ dependencies = [
 
 [[package]]
 name = "rustmp-runtime"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3f64e9333c8b8f5ec96fb181da9365728c33b5665d7b25528d7104f4038d309"
+version = "0.2.0"
 dependencies = [
  "rustmp-macros",
 ]
 
 [[package]]
 name = "rustmp-ui"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5666e28ed8602b16b419aceb73233118dbc78b8601efa8535a3aae003cd7507a"
+version = "0.2.0"
 dependencies = [
  "rustmp-foundation",
  "rustmp-runtime",

@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use rustmp::material3::prelude::{
-    Card, CardVariant, InputField, InputFieldState, Snackbar, currentColorScheme,
-    mutableStateOf, remember,
+    Alignment, Canvas, Column, HorizontalAlignment, HorizontalArrangement, InputField,
+    InputFieldState, LayoutBox, Modifier, Row, Snackbar, VerticalAlignment, VerticalArrangement,
+    currentColorScheme, mutableStateOf, remember,
 };
 
 use crate::fs::format;
@@ -17,12 +18,22 @@ use super::widgets;
 const CARD_W: f32 = 560.0;
 const CARD_H: f32 = 440.0;
 
+/// 居中对话框画布：用 `LayoutBox(Alignment::Center)` 把卡片定位到窗口中央，
+/// 内部全部使用相对卡片原点的局部坐标，零 offset。
+fn dialog_canvas(w: f32, h: f32, content: impl FnOnce()) {
+    let (vw, vh) = state::viewport();
+    LayoutBox(Modifier::new().size(vw, vh), Alignment::Center, |scope| {
+        scope.Item(Modifier::new().size(w, h), || {
+            Canvas(Modifier::new().size(w, h), |_| content());
+        });
+    });
+}
+
 fn card(x: f32, y: f32, w: f32, h: f32, title: &str) {
     let c = currentColorScheme();
-    Card(x, y, w, h, CardVariant::Elevated, || {
-        widgets::text(title, x + 22.0, y + 18.0, 18.0, c.onSurface);
-        widgets::divider(x + 16.0, y + 52.0, w - 32.0);
-    });
+    widgets::rrect(x, y, w, h, 12.0, c.surfaceContainerHigh);
+    widgets::text(title, x + 22.0, y + 18.0, 18.0, c.onSurface);
+    widgets::divider(x + 16.0, y + 52.0, w - 32.0);
 }
 
 fn center() -> (f32, f32, f32, f32) {
@@ -58,8 +69,10 @@ fn dim() {
 
 fn props_card() {
     let Some(p) = state::props_snapshot() else { return };
-    let (x, y, w, h) = center_sized(560.0, 560.0);
+    let (_, _, w, h) = center_sized(560.0, 560.0);
     dim();
+    let (x, y) = (0.0, 0.0);
+    dialog_canvas(w, h, || {
     card(x, y, w, h, &p.title);
     let c = currentColorScheme();
     let t = crate::i18n::t;
@@ -113,12 +126,15 @@ fn props_card() {
     });
     widgets::button(x + w - 104.0, y + h - 54.0, 88.0, 34.0, &t("确定"), true, true,
         || dispatch(Intent::CloseProperties));
+    });
 }
 
 fn open_with_card() {
     let Some(req) = state::open_with_snapshot() else { return };
-    let (x, y, w, h) = center();
+    let (_, _, w, h) = center();
     dim();
+    let (x, y) = (0.0, 0.0);
+    dialog_canvas(w, h, || {
     card(x, y, w, h, &crate::i18n::t("打开方式"));
     let c = currentColorScheme();
     let target = req.paths.first().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -138,12 +154,15 @@ fn open_with_card() {
         || dispatch(Intent::CancelOpenWith));
     widgets::button(x + w - 104.0, y + h - 54.0, 84.0, 34.0, &crate::i18n::t("确定"), true, true,
         || dispatch(Intent::ConfirmOpenWith));
+    });
 }
 
 fn hash_card() {
     let Some(d) = state::hash_snapshot() else { return };
-    let (x, y, w, h) = center();
+    let (_, _, w, h) = center();
     dim();
+    let (x, y) = (0.0, 0.0);
+    dialog_canvas(w, h, || {
     card(x, y, w, h, &format!("{} · {}", d.kind.label(), crate::i18n::t("校验和")));
     let c = currentColorScheme();
     widgets::text(&format!("{}/{}", d.rows.len(), d.total), x + 24.0, y + 66.0, 13.0, c.onSurfaceVariant);
@@ -164,6 +183,7 @@ fn hash_card() {
         !all.is_empty(), move || dispatch(Intent::CopyText(all.clone())));
     widgets::button(x + w - 104.0, y + h - 54.0, 84.0, 34.0, &crate::i18n::t("关闭"), false, true,
         || dispatch(Intent::CloseHash));
+    });
 }
 
 fn file_label(p: &Path) -> String {
@@ -200,8 +220,10 @@ fn conflict_file_card(
 fn conflict_card() {
     let conflicts = state::conflict_entries();
     let Some((src, dst)) = conflicts.first().cloned() else { return };
-    let (x, y, w, h) = center_sized(560.0, 560.0);
+    let (_, _, w, h) = center_sized(560.0, 560.0);
     dim();
+    let (x, y) = (0.0, 0.0);
+    dialog_canvas(w, h, || {
     card(x, y, w, h, &crate::i18n::t("文件冲突"));
     let c = currentColorScheme();
     let t = crate::i18n::t;
@@ -235,10 +257,19 @@ fn conflict_card() {
     let focus = remember(|| mutableStateOf(0usize));
     let field = remember(|| InputFieldState::new(name_st, focus, 3));
     widgets::text(&t("名称"), x + 22.0, cy + 6.0, 12.0, c.onSurfaceVariant);
-    InputField(
-        field, t("名称").into(), t("名称").into(),
-        x + 82.0, cy, w - 104.0, 30.0, false,
-    );
+    Column(Modifier::new(), VerticalArrangement::Top, HorizontalAlignment::Start, |scope| {
+        scope.Item(Modifier::new().height(cy), || {});
+        scope.Item(Modifier::new().height(30.0), || {
+            Row(Modifier::new().size(w - 22.0, 30.0), HorizontalArrangement::Start,
+                VerticalAlignment::Top, |scope| {
+                scope.Item(Modifier::new().width(60.0), || {});
+                scope.Item(Modifier::new().width(w - 104.0), || {
+                    InputField(Modifier::new().size(w - 104.0, 30.0),
+                        field, t("名称").into(), t("名称").into(), false);
+                });
+            });
+        });
+    });
 
     let typed = name_st.get();
     let typed_file = Path::new(&typed)
@@ -269,13 +300,16 @@ fn conflict_card() {
     widgets::button(x + w - 124.0, by, 102.0, 34.0, &action_label, true, true, move || {
         dispatch(Intent::ResolveConflict(policy.clone()));
     });
+    });
 }
 
 fn purge_card() {
     let Some(paths) = state::purge_request() else { return };
     let empty_all = paths.is_empty();
-    let (x, y, w, h) = center_sized(CARD_W, 240.0);
+    let (_, _, w, h) = center_sized(CARD_W, 240.0);
     dim();
+    let (x, y) = (0.0, 0.0);
+    dialog_canvas(w, h, || {
     card(x, y, w, h, &crate::i18n::t(if empty_all { "清空回收站" } else { "永久删除" }));
     let c = currentColorScheme();
     if empty_all {
@@ -292,6 +326,7 @@ fn purge_card() {
     widgets::button(x + w - 104.0, y + h - 54.0, 84.0, 34.0,
         &crate::i18n::t(if empty_all { "清空" } else { "删除" }), true, true,
         || dispatch(Intent::AnswerPurge(true)));
+    });
 }
 
 fn icon_button(x: f32, y: f32, size: f32, glyph: &str, action: impl Fn() + 'static) {
@@ -308,9 +343,9 @@ fn progress_card() {
     let (vw, vh) = state::viewport();
     let w = 480.0f32.min(vw - 32.0);
     let h = 168.0f32.min(vh - 32.0);
-    let x = (vw - w) / 2.0;
-    let y = (vh - h) / 2.0;
     dim();
+    let (x, y) = (0.0, 0.0);
+    dialog_canvas(w, h, || {
     widgets::rrect(x, y, w, h, 12.0, c.surfaceContainerLowest);
 
     let title = match p.kind {
@@ -377,15 +412,20 @@ fn progress_card() {
             dispatch(Intent::PauseTransfer { id });
         });
     }
+    });
 }
 
 fn toast() {
     let Some(text) = state::toast_text() else { return };
     let (vw, vh) = state::viewport();
     let w = 360.0f32.min(vw - 32.0);
-    let x = (vw - w) / 2.0;
-    let y = vh - 52.0;
-    Snackbar(x, y, w, 34.0, text, None);
+    // Toast 底部居中：LayoutBox 的 BottomCenter 对齐 + 底部留白 18，零 offset。
+    let hint = 18.0f32;
+    LayoutBox(Modifier::new().size(vw, vh - hint), Alignment::BottomCenter, |scope| {
+        scope.Item(Modifier::new().size(w, 34.0), || {
+            Snackbar(Modifier::new().size(w, 34.0), text, None);
+        });
+    });
 }
 
 pub fn draw_all() {

@@ -41,11 +41,13 @@ where
 pub(crate) mod appimage_icon;
 pub mod archive;
 pub(crate) mod deb_icon;
+pub(crate) mod default_app_icon;
 pub(crate) mod deps;
 pub mod entry;
 pub mod format;
 pub mod hash;
 pub mod icon;
+pub mod image_decode;
 pub mod open_with;
 pub mod ops;
 pub(crate) mod pe_icon;

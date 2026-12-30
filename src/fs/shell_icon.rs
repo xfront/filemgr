@@ -22,14 +22,28 @@ use rustmp::runtime::runtime::image_cache;
 
 use super::spawn_bg;
 
-/// 新 runtime 不暴露 `has(id)` / `dimensions(id)`：本地记录已提交 image id 的像素尺寸，
-/// 供组合期翻转 token、按原始宽高 contain 绘制，并让帧泵检测异步解码完成。
-static READY: LazyLock<Mutex<std::collections::HashMap<u64, (u32, u32)>>> =
+/// 已解码图标准备就绪时的记录：尺寸 + 原始 RGBA（供应用层做主题色染色，免二次读盘）。
+struct ReadyIcon {
+    width: u32,
+    height: u32,
+    rgba: Arc<Vec<u8>>,
+}
+
+/// 新 runtime 不暴露 `has(id)` / `dimensions(id)`：本地记录已提交 image id 的像素尺寸
+/// 与原始 RGBA，供组合期翻转 token、按原始宽高 contain 绘制、主题染色与帧泵检测。
+static READY: LazyLock<Mutex<std::collections::HashMap<u64, ReadyIcon>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// 已解码图标准备就绪；返回其原始像素尺寸，供 contain 缩放避免拉伸非方形图标。
 pub fn dimensions(id: u64) -> Option<(u32, u32)> {
-    READY.lock().ok()?.get(&id).copied()
+    READY.lock().ok()?.get(&id).map(|r| (r.width, r.height))
+}
+
+/// 就绪图标的原始 RGBA 与尺寸，供主题色染色复用。
+pub fn rgba(id: u64) -> Option<(Arc<Vec<u8>>, u32, u32)> {
+    let guard = READY.lock().ok()?;
+    let icon = guard.get(&id)?;
+    Some((Arc::clone(&icon.rgba), icon.width, icon.height))
 }
 
 /// 就绪图标计数；帧泵据此判断是否有后台解码完成，需要触发一次重组换上真实图标。
@@ -59,6 +73,8 @@ struct IconCache {
     map: Arc<Mutex<HashMap<PathBuf, Option<Icon>>>>,
     /// 正在后台提取的路径，避免同一文件在首次组合里重复派发任务。
     in_flight: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
+    /// 系统默认应用关联指纹；变化时清空内存缓存，让新默认应用的图标生效。
+    epoch: Mutex<u64>,
 }
 
 impl IconCache {
@@ -66,6 +82,24 @@ impl IconCache {
         Self {
             map: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            epoch: Mutex::new(0),
+        }
+    }
+
+    fn ensure_epoch(&self, epoch: u64) {
+        if let Ok(mut cur) = self.epoch.lock() {
+            if *cur != epoch {
+                *cur = epoch;
+                if let Ok(mut map) = self.map.lock() {
+                    map.clear();
+                }
+            }
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut map) = self.map.lock() {
+            map.clear();
         }
     }
 
@@ -129,7 +163,13 @@ impl IconCache {
             extract,
             move |rgba| {
                 if let Some((px, w, h)) = rgba {
-                    let _ = READY.lock().map(|mut r| r.insert(id, (w, h)));
+                    let shared = Arc::new(px);
+                    let _ = READY.lock().map(|mut r| r.insert(id, ReadyIcon {
+                        width: w,
+                        height: h,
+                        rgba: Arc::clone(&shared),
+                    }));
+                    let px = Arc::try_unwrap(shared).unwrap_or_else(|a| (*a).clone());
                     image_cache::submitDecoded(id, px, w, h);
                 } else if !keep_failures {
                     // Windows Shell 偶发失败：清掉占位，下次重组重试。
@@ -155,9 +195,12 @@ const CACHE_FAILURES: bool = cfg!(unix);
 
 // ═══════════════════════ 临时目录磁盘图标缓存 ═══════════════════════
 
-/// 缓存目录：系统临时目录隔离出应用自有子目录，失败（无权限/满盘）时静默降级到不缓存。
+/// 缓存目录：系统临时目录隔离出应用自有子目录，并按默认应用关联指纹分代，
+/// 系统默认程序变更后自动切到新目录，避免命中旧应用的图标。
 fn icon_cache_dir() -> PathBuf {
-    std::env::temp_dir().join("filemgr-icon-cache")
+    std::env::temp_dir()
+        .join("filemgr-icon-cache")
+        .join(format!("{:016x}", super::default_app_icon::assoc_fingerprint()))
 }
 
 /// 文件指纹：修改时间（秒+纳秒）与长度。路径相同但内容被替换时据此让缓存失效。
@@ -324,6 +367,10 @@ pub fn icon_for_path(target: &Path) -> Option<(u64, u64)> {
     if is_deb_path(target) && crate::fs::archive::is_oversized_icon(target) {
         return None;
     }
+    PATH_CACHE.ensure_epoch(super::default_app_icon::assoc_fingerprint());
+    // 用户在「打开方式」里保存的默认应用只在主线程读取（后台不得触碰 MainCell）。
+    let ext = crate::fs::open_with::extension(target);
+    let user_default = super::default_app_icon::user_default_desktop(&ext);
     let owned = target.to_path_buf();
     PATH_CACHE.cached_async(target, CACHE_FAILURES, move || {
         let target = owned.as_path();
@@ -339,7 +386,10 @@ pub fn icon_for_path(target: &Path) -> Option<(u64, u64)> {
             } else if is_deb_path(target) {
                 crate::fs::deb_icon::rgba(target).or_else(|| platform_rgba(target))
             } else {
-                platform_rgba(target)
+                // 普通文件优先显示默认打开应用的图标；`.desktop` 自身与 ELF
+                // 可执行文件由 platform_rgba 提供自身图标，放在其后兜底。
+                super::default_app_icon::rgba(target, user_default.as_deref())
+                    .or_else(|| platform_rgba(target))
             };
             if let Some((px, w, h)) = &fresh {
                 write_cached_rgba(target, px, *w, *h);
@@ -347,6 +397,13 @@ pub fn icon_for_path(target: &Path) -> Option<(u64, u64)> {
             fresh
         })
     })
+}
+
+/// 清除内存中的图标缓存（用户在「打开方式」中改了默认应用后调用）。
+pub fn invalidate_cache() {
+    PATH_CACHE.clear();
+    LINK_CACHE.clear();
+    super::default_app_icon::invalidate_fingerprint();
 }
 
 /// 链接先解析目标，再复用 `icon_for_path` 的路径缓存。链接解析很轻，同步完成即可。
@@ -480,7 +537,7 @@ mod windows_impl {
 }
 
 #[cfg(unix)]
-mod unix_impl {
+pub(crate) mod unix_impl {
     use std::io::Read;
     use std::path::{Path, PathBuf};
     #[cfg(target_os = "macos")]
@@ -509,49 +566,158 @@ mod unix_impl {
         roots
     }
 
+    /// 尺寸目录名解析：形如 `48x48`、`256x256@2x`、`64`，只取 `x` 之前的边长，
+    /// 不能把所有数字拼起来（否则 `16x16` 会变成 1616 反而压过 `48x48`）。
+    fn size_of_dir(dir_name: &str) -> Option<u32> {
+        dir_name
+            .split(['x', '@'])
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+    }
+
     /// 主题目录尺寸优先级：48/64/128 这类中等尺寸最清晰，16/32 太小，scalable 是 SVG。
-    fn icon_score(dir_name: &str) -> u32 {
-        let digits: String = dir_name.chars().filter(|c| c.is_ascii_digit()).collect();
-        let size = digits.parse::<u32>().unwrap_or(0);
-        if (32..=128).contains(&size) {
-            1000 - size.abs_diff(64)
-        } else if size > 128 {
-            500 - (size / 8).min(400)
-        } else if size > 0 {
-            100 + size
-        } else {
-            50 // scalable / 无尺寸目录
+    pub(crate) fn icon_score(dir_name: &str) -> u32 {
+        match size_of_dir(dir_name) {
+            Some(size) if (32..=128).contains(&size) => 1000 - size.abs_diff(64),
+            Some(size) if size > 128 => 500 - (size / 8).min(400),
+            Some(size) if size > 0 => 100 + size,
+            _ => 50, // scalable / 无尺寸目录
         }
     }
 
-    /// 在图标根目录下按 freedesktop 主题约定查找：`<theme>/<size>/<category>/<name>.{png,svg}`，
-    /// 以及扁平 `<root>/<name>.{png,svg}`。收集所有候选按尺寸打分选最优，避免先撞到 16x16 小图。
-    fn find_in(root: &Path, stem: &str) -> Option<PathBuf> {
+    /// 系统图标主题支持的扩展名（含 XPM/ICO/SVGZ，覆盖历史 `.desktop` 的 `Icon=`）。
+    pub(crate) const ICON_EXTS: [&str; 5] = ["png", "svg", "svgz", "xpm", "ico"];
+
+    /// 当前桌面图标主题：优先 GTK 配置文件，其次 gsettings（Cinnamon/GNOME 通过 dconf）。
+    /// 只探测一次并缓存，避免组合期反复 fork 进程。
+    pub(crate) fn current_icon_theme() -> Option<String> {
+        use std::sync::OnceLock;
+        static THEME: OnceLock<Option<String>> = OnceLock::new();
+        THEME
+            .get_or_init(|| {
+                for ini in [
+                    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/gtk-3.0/settings.ini")),
+                    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/gtk-4.0/settings.ini")),
+                ] {
+                    if let Some(path) = ini {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            let mut in_settings = false;
+                            for line in text.lines() {
+                                let line = line.trim();
+                                if line.starts_with('[') {
+                                    in_settings = line == "[Settings]";
+                                    continue;
+                                }
+                                if in_settings {
+                                    if let Some(v) = line.strip_prefix("gtk-icon-theme-name") {
+                                        if let Some((_, val)) = v.split_once('=') {
+                                            let val = val.trim();
+                                            if !val.is_empty() {
+                                                return Some(val.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let out = std::process::Command::new("gsettings")
+                    .args(["get", "org.gnome.desktop.interface", "icon-theme"])
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let s = String::from_utf8_lossy(&out.stdout);
+                let name = s.trim().trim_matches('\'');
+                (!name.is_empty()).then(|| name.to_string())
+            })
+            .clone()
+    }
+
+    /// 解析 `<theme>/index.theme` 的 `Inherits=`，按「当前主题 → 继承链 → hicolor → 其余主题」
+    /// 排序，保证图标来自用户桌面正在使用的主题，而不是任意高分主题。
+    pub(crate) fn theme_order() -> Vec<String> {
+        let mut order: Vec<String> = Vec::new();
+        fn push(order: &mut Vec<String>, name: &str) {
+            if !name.is_empty() && !order.iter().any(|s| s == name) {
+                order.push(name.to_string());
+            }
+        }
+        if let Some(cur) = current_icon_theme() {
+            push(&mut order, &cur);
+        }
+        // 广度展开继承链：先当前主题的父主题，再父主题的父主题。
+        let mut i = 0;
+        while i < order.len() {
+            let name = order[i].clone();
+            for root in icon_roots() {
+                let index = root.join(&name).join("index.theme");
+                let Ok(text) = std::fs::read_to_string(&index) else { continue };
+                let mut in_section = false;
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.starts_with('[') {
+                        in_section = line == "[Icon Theme]";
+                        continue;
+                    }
+                    if in_section {
+                        if let Some(v) = line.strip_prefix("Inherits=") {
+                            for parent in v.split(',') {
+                                push(&mut order, parent.trim());
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            i += 1;
+        }
+        push(&mut order, "hicolor");
+        // 其余主题作为兜底，保持按目录名字母序稳定。
+        let mut others = Vec::new();
+        for root in icon_roots() {
+            let Ok(entries) = std::fs::read_dir(&root) else { continue };
+            for e in entries.flatten() {
+                if e.path().is_dir() {
+                    others.push(e.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        others.sort();
+        for name in others {
+            push(&mut order, &name);
+        }
+        order
+    }
+
+    /// 在单个主题目录内查找同名图标，返回主题内最优 `(尺寸分, 路径)`。
+    /// 兼容两种布局：`<theme>/<size>/<category>/<name>`（hicolor/Papirus/Yaru）与
+    /// `<theme>/<category>/<size>/<name>`（Mint-Y/Mint-L/Mint-X）。
+    pub(crate) fn find_in(tdir: &Path, stem: &str) -> Option<(u32, PathBuf)> {
         let mut best: Option<(u32, PathBuf)> = None;
         let mut consider = |path: PathBuf, score: u32| {
             if path.is_file() && best.as_ref().map_or(true, |(s, _)| score > *s) {
                 best = Some((score, path));
             }
         };
-        for ext in ["png", "svg"] {
+        for ext in ICON_EXTS {
             let file = format!("{stem}.{ext}");
-            consider(root.join(&file), 200);
-            let Ok(themes) = std::fs::read_dir(root) else { continue };
-            for theme in themes.flatten() {
-                let tdir = theme.path();
-                if !tdir.is_dir() {
+            consider(tdir.join(&file), 60);
+            let Ok(subdirs) = std::fs::read_dir(tdir) else { continue };
+            for entry in subdirs.flatten() {
+                let sdir = entry.path();
+                if !sdir.is_dir() {
                     continue;
                 }
-                consider(tdir.join(&file), 200);
-                let Ok(sizes) = std::fs::read_dir(&tdir) else { continue };
-                for size in sizes.flatten() {
-                    let sdir = size.path();
-                    if !sdir.is_dir() {
-                        continue;
-                    }
-                    let score = icon_score(&size.file_name().to_string_lossy());
+                let sub = entry.file_name().to_string_lossy().into_owned();
+                let size_score = size_of_dir(&sub)
+                    .map(|n| icon_score(&n.to_string()))
+                    .or_else(|| (sub == "scalable").then_some(icon_score("scalable")));
+                if let Some(score) = size_score {
+                    // 标准布局：<theme>/<size>/<name> 与 <theme>/<size>/<category>/<name>。
                     consider(sdir.join(&file), score);
-                    // 主题目录常是 hicolor/<size>/<category> 三层（apps/mimetypes/...）。
                     if let Ok(cats) = std::fs::read_dir(&sdir) {
                         for cat in cats.flatten() {
                             if cat.path().is_dir() {
@@ -559,14 +725,31 @@ mod unix_impl {
                             }
                         }
                     }
+                } else {
+                    // Mint 布局：<theme>/<category>/<name> 与 <theme>/<category>/<size>/<name>。
+                    consider(sdir.join(&file), 60);
+                    if let Ok(sizes) = std::fs::read_dir(&sdir) {
+                        for size in sizes.flatten() {
+                            let sp = size.path();
+                            if !sp.is_dir() {
+                                continue;
+                            }
+                            let name = size.file_name().to_string_lossy().into_owned();
+                            let sc = size_of_dir(&name)
+                                .map(|n| icon_score(&n.to_string()))
+                                .or_else(|| (name == "scalable").then_some(icon_score("scalable")))
+                                .unwrap_or(50);
+                            consider(sp.join(&file), sc + 10);
+                        }
+                    }
                 }
             }
         }
-        best.map(|(_, p)| p)
+        best
     }
 
     /// 支持三种 `Icon=` 形式：绝对路径、相对 `.desktop` 所在目录的路径、freedesktop 主题名。
-    fn find_icon(name: &str, desktop_dir: Option<&Path>) -> Option<PathBuf> {
+    pub(crate) fn find_icon(name: &str, desktop_dir: Option<&Path>) -> Option<PathBuf> {
         if !name.is_empty() && (name.contains('/') || name.contains('\\')) {
             let raw = PathBuf::from(name);
             let candidate = if raw.is_absolute() {
@@ -577,28 +760,66 @@ mod unix_impl {
             if candidate.is_file() {
                 return Some(candidate);
             }
-            // 路径可以省略扩展名（主题查找会自动补 .png/.svg）。
-            for ext in ["png", "svg"] {
+            // 路径可以省略扩展名（主题查找会自动补 .png/.svg 等）。
+            for ext in ICON_EXTS {
                 let with_ext = candidate.with_extension(ext);
                 if with_ext.is_file() {
                     return Some(with_ext);
                 }
             }
         }
-        // 图标名可能自带 .png/.svg 后缀，去掉再搜。
+        // freedesktop 也允许不带斜杠的相对文件名（相对 .desktop 所在目录）。
+        if let Some(dir) = desktop_dir {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            for ext in ICON_EXTS {
+                let with_ext = candidate.with_extension(ext);
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+        // 图标名可能自带扩展名后缀，去掉再搜。
         let stem = name.rsplit_once('.').map_or(name, |(s, ext)| {
-            if ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("svg") {
+            if ICON_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
                 s
             } else {
                 name
             }
         });
-        for root in icon_roots() {
-            if let Some(path) = find_in(&root, stem) {
-                return Some(path);
+        let themes = theme_order();
+        let roots = icon_roots();
+        let mut best: Option<(u32, PathBuf)> = None;
+        // 主题优先级权重远高于尺寸分：当前主题里的 32px 图标也胜过其它主题的 64px。
+        for (ri, root) in roots.iter().enumerate() {
+            let root_bonus = ((roots.len() - ri) * 100_000) as u32;
+            for (ti, theme) in themes.iter().enumerate() {
+                let bonus = root_bonus + ((themes.len() - ti) * 1_000) as u32;
+                let tdir = root.join(theme);
+                if !tdir.is_dir() {
+                    continue;
+                }
+                if let Some((score, path)) = find_in(&tdir, stem) {
+                    let total = bonus + score;
+                    if best.as_ref().map_or(true, |(s, _)| total > *s) {
+                        best = Some((total, path));
+                    }
+                }
+            }
+            // /usr/share/pixmaps 这类扁平目录。
+            for ext in ICON_EXTS {
+                let p = root.join(format!("{stem}.{ext}"));
+                if p.is_file() {
+                    let total = root_bonus;
+                    if best.as_ref().map_or(true, |(s, _)| total > *s) {
+                        best = Some((total, p));
+                    }
+                }
             }
         }
-        None
+        best.map(|(_, p)| p)
     }
 
     fn is_elf(path: &Path) -> bool {
@@ -617,7 +838,7 @@ mod unix_impl {
     }
 
     /// 解析 `.desktop` 的 `[Desktop Entry]` 段里的 Icon=；跳过后续 Action 子段。
-    fn desktop_icon_name(path: &Path) -> Option<String> {
+    pub(crate) fn desktop_icon_name(path: &Path) -> Option<String> {
         let text = std::fs::read_to_string(path).ok()?;
         let mut in_entry = false;
         for line in text.lines() {
@@ -628,6 +849,13 @@ mod unix_impl {
             }
             if in_entry {
                 if let Some(icon) = line.strip_prefix("Icon=").map(str::trim) {
+                    // 兼容 flatpak://<app-id> 写法及个别 desktop 尾部误带的注释。
+                    let icon = icon
+                        .strip_prefix("flatpak://")
+                        .unwrap_or(icon)
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
                     if !icon.is_empty() {
                         return Some(icon.to_string());
                     }
@@ -825,6 +1053,52 @@ mod tests {
         std::fs::write(&target, b"garbage").unwrap();
         assert!(read_cached_rgba_in(&dir, &file).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_icon_name_reads_main_entry_and_flatpak_prefix() {
+        use unix_impl::desktop_icon_name;
+        let dir = std::env::temp_dir().join(format!("filemgr-desktop-icon-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("app.desktop");
+        std::fs::write(
+            &file,
+            "[Desktop Entry]\nName=App\nIcon=flatpak://org.example.App # comment\n\
+             [Desktop Action New]\nIcon=other\n",
+        )
+        .unwrap();
+        assert_eq!(desktop_icon_name(&file).as_deref(), Some("org.example.App"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn theme_icon_size_score_prefers_medium_over_16px() {
+        use unix_impl::icon_score;
+        assert!(icon_score("48x48") > icon_score("16x16"));
+        assert!(icon_score("64x64") > icon_score("256x256"));
+        assert!(icon_score("64") > icon_score("scalable"));
+        assert!(icon_score("48x48@2x") > icon_score("16x16@2x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn theme_order_puts_current_desktop_theme_first() {
+        use unix_impl::theme_order;
+        let order = theme_order();
+        assert!(!order.is_empty());
+        assert!(order.iter().any(|s| s == "hicolor"));
+        // 当前桌面主题（如 Mint-Y-Sand）必须排在 Papirus 等次要主题之前，
+        // 否则关联应用图标会选到别的主题、甚至回退到自绘矢量图标。
+        if let Some(cur) = unix_impl::current_icon_theme() {
+            let pos = order.iter().position(|s| s == &cur);
+            assert_eq!(pos, Some(0), "当前主题应排首位: {order:?}");
+            if let Some(papirus) = order.iter().position(|s| s == "Papirus") {
+                assert!(pos.unwrap() < papirus);
+            }
+        }
     }
 
     #[cfg(unix)]
